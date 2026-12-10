@@ -1,0 +1,39 @@
+cabal-version: 3.0
+name: codex-mcp
+version: 0.1.0.0
+synopsis: MCP bridge for the Codex Managed App Server
+build-type: Simple
+extra-doc-files: README.md
+
+common settings
+  default-language: GHC2021
+  default-extensions: OverloadedStrings, TupleSections
+  ghc-options: -Wall
+  build-depends: base >=4.18 && <5, aeson >=2.2 && <3, bytestring, text
+
+library
+  import: settings
+  hs-source-dirs: src
+  exposed-modules: Auth, Bridge, Daemon, Mcp, Rpc, Schema, Transport
+  build-depends:
+    async, containers, crypton >=2 && <3, directory, filepath, http-client, http-client-tls, http-types,
+    mcp-server >=0.3.0.2 && <0.4, network, network-uri, process,
+    stm, temporary, transformers, unix, vector, wai, warp, websockets,
+    ram
+
+executable codex-mcp
+  import: settings
+  hs-source-dirs: app
+  other-modules: Paths_codex_mcp
+  autogen-modules: Paths_codex_mcp
+  main-is: Main.hs
+  ghc-options: -threaded -rtsopts
+  build-depends: codex-mcp, containers, optparse-applicative
+
+test-suite bridge-tests
+  import: settings
+  type: exitcode-stdio-1.0
+  hs-source-dirs: test
+  main-is: Main.hs
+  ghc-options: -threaded
+  build-depends: codex-mcp, async, containers, stm, mcp-server

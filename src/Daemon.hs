@@ -1,0 +1,124 @@
+module Daemon
+  ( Discovery (..), Daemon (..), Binary, discover, verifyBinary, daemonJson
+  , generateRegistry, serverVersion
+  ) where
+
+import Control.Monad (unless, when)
+import Data.Aeson
+import Data.Aeson.Types (Parser, parseEither)
+import qualified Data.ByteString.Lazy as BL
+import Data.Text (Text)
+import Data.Text.Encoding (encodeUtf8)
+import qualified Data.Text as T
+import Schema (Registry, loadRegistry)
+import System.Directory (canonicalizePath, findExecutable)
+import System.Exit (ExitCode (..))
+import qualified System.Posix.Files as Posix
+import System.Posix.Types (DeviceID, FileID, FileOffset)
+import System.IO.Temp (withSystemTempDirectory)
+import System.Process (proc, readCreateProcessWithExitCode)
+import System.Timeout (timeout)
+
+data Discovery = Discovery
+  { cli :: FilePath
+  , binaryOverride :: Maybe FilePath
+  , socketOverride :: Maybe FilePath
+  , experimental :: Bool
+  } deriving (Eq, Show)
+
+-- File identity also detects ordinary replacements that reuse a version string.
+data Binary = Binary
+  { binaryPath :: FilePath
+  , binaryVersion :: Text
+  , binaryIdentity :: (DeviceID, FileID, FileOffset, Rational)
+  } deriving (Eq, Show)
+
+data Daemon = Daemon
+  { socketPath :: FilePath
+  , binary :: Binary
+  , discoveredVersion :: Maybe Text
+  , installedVersion :: Maybe Text
+  , managedPath :: Maybe FilePath
+  } deriving (Eq, Show)
+
+discover :: Discovery -> IO Daemon
+discover settings = case socketOverride settings of
+  Just path -> do
+    selected <- identify (maybe (cli settings) id (binaryOverride settings))
+    pure (Daemon path selected Nothing Nothing Nothing)
+  Nothing -> do
+    stdout <- runCli 10000000 (cli settings) ["app-server", "daemon", "version"]
+    value <- either fail pure (eitherDecode (BL.fromStrict (encodeUtf8 stdout)))
+    (path, managed, installed, running) <- either fail pure (parseEither statusFields value)
+    selected <- identify (maybe managed id (binaryOverride settings))
+    unless (binaryVersion selected == running) $
+      fail ("Schema generator version " <> T.unpack (binaryVersion selected)
+        <> " does not match running app-server version " <> T.unpack running
+        <> ". Supply a matching binary with --managed-codex.")
+    pure (Daemon path selected (Just running) installed (Just managed))
+  where
+    statusFields = withObject "daemon version" $ \o -> do
+      status <- o .: "status"
+      unless (status == ("running" :: Text)) (fail ("Daemon status is " <> T.unpack status))
+      (,,,) <$> o .: "socketPath" <*> o .: "managedCodexPath"
+            <*> o .:? "managedCodexVersion" <*> o .: "appServerVersion"
+
+verifyBinary :: Daemon -> IO ()
+verifyBinary daemon = do
+  let selected = binary daemon
+  current <- identify (binaryPath selected)
+  unless (current == selected) (fail "Codex binary changed while preparing this connection")
+
+generateRegistry :: Discovery -> Daemon -> IO Registry
+generateRegistry settings daemon = withSystemTempDirectory "codex-mcp-schema" $ \directory -> do
+  _ <- runCli 60000000 (binaryPath (binary daemon)) $
+    ["app-server", "generate-json-schema", "--out", directory] ++ ["--experimental" | experimental settings]
+  loadRegistry directory
+
+serverVersion :: Daemon -> Value -> Parser Text
+serverVersion daemon = withObject "Codex initialize result" $ \o -> do
+  agent <- o .: "userAgent"
+  actual <- case T.words (T.drop 1 (T.dropWhile (/= '/') agent)) of
+    version : _ -> pure version
+    _ -> fail "Codex initialize userAgent omitted the app-server version"
+  when (actual /= binaryVersion (binary daemon) || maybe False (/= actual) (discoveredVersion daemon)) $
+    fail ("Connected to app-server " <> T.unpack actual <> ", but the schema generator is "
+      <> T.unpack (binaryVersion (binary daemon)))
+  pure actual
+
+daemonJson :: Daemon -> Text -> Value
+daemonJson daemon connected = object
+  [ "socketPath" .= socketPath daemon
+  , "appServerVersion" .= connected
+  , "managedCodexPath" .= managedPath daemon
+  , "managedCodexVersion" .= installedVersion daemon
+  , "schemaCodexPath" .= binaryPath (binary daemon)
+  , "schemaCodexVersion" .= binaryVersion (binary daemon)
+  ]
+
+identify :: FilePath -> IO Binary
+identify executable = do
+  found <- findExecutable executable >>= maybe (fail ("Codex executable not found: " <> executable)) pure
+  path <- canonicalizePath found
+  before <- fingerprint path
+  stdout <- runCli 10000000 path ["--version"]
+  version <- case T.words stdout of
+    ["codex-cli", v] -> pure v
+    _ -> fail ("Unexpected response from " <> path <> " --version")
+  after <- fingerprint path
+  unless (before == after) (fail "Codex binary was replaced during version discovery")
+  pure (Binary path version after)
+  where
+    fingerprint path = do
+      file <- Posix.getFileStatus path
+      pure (Posix.deviceID file, Posix.fileID file, Posix.fileSize file,
+            toRational (Posix.modificationTimeHiRes file))
+
+runCli :: Int -> FilePath -> [String] -> IO Text
+runCli duration executable args = do
+  result <- timeout duration (readCreateProcessWithExitCode (proc executable args) "")
+  case result of
+    Just (ExitSuccess, output, _) -> pure (T.pack output)
+    Just (ExitFailure code, _, err) -> fail $
+      unwords (executable : args) <> " failed (" <> show code <> "): " <> T.unpack (T.strip (T.pack err))
+    Nothing -> fail (unwords (executable : args) <> " timed out")
