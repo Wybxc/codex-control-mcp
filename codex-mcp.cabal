@@ -14,13 +14,13 @@ common settings
 library
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, ToolPolicy, Transport
-  other-modules: Paths_codex_mcp, SchemaDocument
+  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, SchemaDocument, ToolPolicy, Transport
+  other-modules: Paths_codex_mcp, McpHttp
   autogen-modules: Paths_codex_mcp
   build-depends:
     async, containers, crypton >=2 && <3, directory, filepath, http-types,
     mcp-server >=0.3.0.2 && <0.4, network, network-uri, process,
-    retry, scientific, stm, temporary, transformers, unix, vector, wai, warp, websockets,
+    retry, scientific, stm, temporary, transformers, unix, vector, time, wai, wai-extra >=3.1.6 && <3.2, warp, websockets,
     ram
 
 executable codex-mcp

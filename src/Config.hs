@@ -3,6 +3,7 @@ module Config
   , Duration, seconds, microseconds, defaultTimeout, version
   ) where
 
+import Data.Time.Clock (NominalDiffTime)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Version (showVersion)
@@ -23,13 +24,16 @@ port :: Int -> Either String Port
 port n | n >= 1 && n <= 65535 = Right (Port n)
        | otherwise = Left "Port must be between 1 and 65535"
 
-newtype Duration = Duration { microseconds :: Int }
+type Duration = NominalDiffTime
+
+microseconds :: Duration -> Int
+microseconds duration = round (duration * 1000000)
 
 defaultTimeout :: Duration
-defaultTimeout = Duration 30000000
+defaultTimeout = 30
 
 seconds :: Int -> Either String Duration
-seconds n | n >= 1 && n <= 600 = Right (Duration (n * 1000000))
+seconds n | n >= 1 && n <= 600 = Right (fromIntegral n)
           | otherwise = Left "RPC timeout must be between 1 and 600 seconds"
 
 version :: Text

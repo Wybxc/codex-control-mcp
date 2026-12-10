@@ -1,16 +1,17 @@
 module Daemon
-  ( Discovery (..), Daemon (..), Binary, discover, verifyBinary, daemonJson
-  , generateRegistry, serverVersion
+  ( Discovery (..), Daemon, VerifiedDaemon, Binary, discover, socketPath
+  , verifyDaemon, daemonIdentity, daemonVersion, daemonJson, generateRegistry
   ) where
 
 import Control.Monad (unless, when)
+import Config (Duration, microseconds)
 import Data.Aeson
 import Data.Aeson.Types (Parser, parseEither)
 import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import qualified Data.Text as T
-import Schema (Registry, loadRegistry)
+import Schema (SomeProtocol, loadRegistry)
 import System.Directory (canonicalizePath, findExecutable)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -42,13 +43,23 @@ data Daemon = Daemon
   , managedPath :: Maybe FilePath
   } deriving (Eq, Show)
 
+-- The daemon reports a version, while the local filesystem identifies the
+-- generator. The upstream contract connects those two observations.
+data VerifiedDaemon = VerifiedDaemon Daemon Text
+
+daemonIdentity :: VerifiedDaemon -> Binary
+daemonIdentity (VerifiedDaemon daemon _) = binary daemon
+
+daemonVersion :: VerifiedDaemon -> Text
+daemonVersion (VerifiedDaemon _ running) = running
+
 discover :: Discovery -> IO Daemon
 discover settings = case socketOverride settings of
   Just path -> do
     selected <- identify (maybe (cli settings) id (binaryOverride settings))
     pure (Daemon path selected Nothing Nothing Nothing)
   Nothing -> do
-    stdout <- runCli 10000000 (cli settings) ["app-server", "daemon", "version"]
+    stdout <- runCli 10 (cli settings) ["app-server", "daemon", "version"]
     value <- either fail pure (eitherDecode (BL.fromStrict (encodeUtf8 stdout)))
     (path, managed, installed, running) <- either fail pure (parseEither statusFields value)
     selected <- identify (maybe managed id (binaryOverride settings))
@@ -70,11 +81,19 @@ verifyBinary daemon = do
   current <- identify (binaryPath selected)
   unless (current == selected) (fail "Codex binary changed while preparing this connection")
 
-generateRegistry :: Discovery -> Daemon -> IO Registry
-generateRegistry settings daemon = withSystemTempDirectory "codex-mcp-schema" $ \directory -> do
-  _ <- runCli 60000000 (binaryPath (binary daemon)) $
+verifyDaemon :: Daemon -> Value -> IO VerifiedDaemon
+verifyDaemon daemon result = do
+  running <- either fail pure (parseEither (serverVersion daemon) result)
+  verifyBinary daemon
+  pure (VerifiedDaemon daemon running)
+
+generateRegistry :: Discovery -> VerifiedDaemon -> IO SomeProtocol
+generateRegistry settings (VerifiedDaemon daemon _) = withSystemTempDirectory "codex-mcp-schema" $ \directory -> do
+  _ <- runCli 60 (binaryPath (binary daemon)) $
     ["app-server", "generate-json-schema", "--out", directory] ++ ["--experimental" | experimental settings]
-  loadRegistry directory
+  registry <- loadRegistry directory
+  verifyBinary daemon
+  pure registry
 
 serverVersion :: Daemon -> Value -> Parser Text
 serverVersion daemon = withObject "Codex initialize result" $ \o -> do
@@ -87,8 +106,8 @@ serverVersion daemon = withObject "Codex initialize result" $ \o -> do
       <> T.unpack (binaryVersion (binary daemon)))
   pure actual
 
-daemonJson :: Daemon -> Text -> Value
-daemonJson daemon connected = object
+daemonJson :: VerifiedDaemon -> Value
+daemonJson (VerifiedDaemon daemon connected) = object
   [ "socketPath" .= socketPath daemon
   , "appServerVersion" .= connected
   , "managedCodexPath" .= managedPath daemon
@@ -102,7 +121,7 @@ identify executable = do
   found <- findExecutable executable >>= maybe (fail ("Codex executable not found: " <> executable)) pure
   path <- canonicalizePath found
   before <- fingerprint path
-  stdout <- runCli 10000000 path ["--version"]
+  stdout <- runCli 10 path ["--version"]
   version <- case T.words stdout of
     ["codex-cli", v] -> pure v
     _ -> fail ("Unexpected response from " <> path <> " --version")
@@ -115,11 +134,11 @@ identify executable = do
       pure (Posix.deviceID file, Posix.fileID file, Posix.fileSize file,
             toRational (Posix.modificationTimeHiRes file))
 
-runCli :: Int -> FilePath -> [String] -> IO Text
+runCli :: Duration -> FilePath -> [String] -> IO Text
 runCli duration executable args = do
   environment <- filter (\(key, _) -> key `elem` inherited) <$> getEnvironment
   let child = (proc executable args) {env = Just environment}
-  result <- timeout duration (readCreateProcessWithExitCode child "")
+  result <- timeout (microseconds duration) (readCreateProcessWithExitCode child "")
   case result of
     Just (ExitSuccess, output, _) -> pure (T.pack output)
     Just (ExitFailure code, _, _) -> fail $

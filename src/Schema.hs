@@ -1,77 +1,126 @@
+{-# LANGUAGE NoPolyKinds #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE RoleAnnotations #-}
 module Schema
-  ( Tool (..), Registry, ParamCodec, inputSchema, decodeArguments
-  , loadRegistry, compileRegistry
+  ( Tool, toolName, toolMethod, toolDescription, toolCodec
+  , Registry, SomeProtocol, withRegistry, registryTools, lookupTool, loadRegistry, compileRegistry
+  , ParamCodec, inputSchema, decodeArguments, encodeArguments
+  , AuthorizedRequest, CallError (..), authorize, requestParts
   ) where
 
 import Control.Applicative ((<|>))
 import Control.Monad (foldM, forM_, unless, when)
 import Data.Aeson
-import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import SchemaDocument
 import ToolPolicy
 
-data Tool = Tool
-  { toolName :: Text
-  , toolMethod :: MethodName
-  , toolDescription :: Text
-  , toolCodec :: ParamCodec
-  } deriving (Eq, Show)
+type role Tool nominal
+data Tool protocol = Tool Text MethodName Text ParamCodec deriving (Eq, Show)
 
-type Registry = Map Text Tool
+toolName :: Tool protocol -> Text
+toolName (Tool name _ _ _) = name
+
+toolMethod :: Tool protocol -> MethodName
+toolMethod (Tool _ method _ _) = method
+
+toolDescription :: Tool protocol -> Text
+toolDescription (Tool _ _ description _) = description
+
+toolCodec :: Tool protocol -> ParamCodec
+toolCodec (Tool _ _ _ codec) = codec
+
+type role Registry nominal
+newtype Registry protocol = Registry (Map Text (Tool protocol))
+data SomeProtocol = forall protocol. SomeProtocol (Registry protocol)
+
+instance Eq SomeProtocol where
+  SomeProtocol left == SomeProtocol right = signature left == signature right
+    where
+      signature = map (\t -> (toolName t, toolMethod t, toolDescription t, toolCodec t)) . registryTools
+
+withRegistry :: SomeProtocol -> (forall protocol. Registry protocol -> a) -> a
+withRegistry (SomeProtocol registry) run = run registry
+
+registryTools :: Registry protocol -> [Tool protocol]
+registryTools (Registry tools) = Map.elems tools
+
+lookupTool :: Text -> Registry protocol -> Maybe (Tool protocol)
+lookupTool name (Registry tools) = Map.lookup name tools
 
 data RequestSpec = RequestSpec MethodName (Maybe Text) ParameterSpec
 data ParameterSpec = Absent | Required FilePath Value | Optional FilePath Value
 
-data Closed = Closed Value Object deriving (Eq, Show)
-data ParamCodec = NoParams | DirectObject Closed | RequiredField Closed | OptionalField Closed
+data ParamCodec = EmptyCodec | ObjectCodec ObjectSchema | RequiredCodec ClosedSchema | OptionalCodec ClosedSchema
   deriving (Eq, Show)
 
+codecSchema :: ParamCodec -> ObjectSchema
+codecSchema EmptyCodec = emptyObject
+codecSchema (ObjectCodec witness) = witness
+codecSchema (RequiredCodec schema) = wrappedObject True schema
+codecSchema (OptionalCodec schema) = wrappedObject False schema
+
 inputSchema :: ParamCodec -> Object
-inputSchema codec = KM.insert "$schema" (String draft) $ case codec of
-  NoParams -> wrapper [] []
-  DirectObject (Closed (Object fields) defs) -> withDefinitions defs (KM.insert "type" (String "object") fields)
-  DirectObject (Closed rule defs) ->
-    withDefinitions defs (KM.fromList ["type" .= String "object", "allOf" .= [rule]])
-  RequiredField (Closed rule defs) -> withDefinitions defs (wrapper ["params" .= rule] ["params"])
-  OptionalField (Closed rule defs) -> withDefinitions defs (wrapper ["params" .= rule] [])
+inputSchema = objectValue . codecSchema
+
+decodeArguments :: ParamCodec -> Object -> Validation (Maybe Value)
+decodeArguments codec arguments = extract <$> validateObject (codecSchema codec) arguments
   where
-    withDefinitions defs fields
-      | KM.null defs = fields
-      | otherwise = KM.insert "definitions" (Object defs) fields
-    wrapper properties required = KM.fromList
-      [ "type" .= String "object", "properties" .= object properties, "required" .= (required :: [Text])
-      , "additionalProperties" .= False
-      ]
+    extract fields = case codec of
+      EmptyCodec -> Nothing
+      ObjectCodec _ -> Just (Object fields)
+      RequiredCodec _ -> KM.lookup "params" fields
+      OptionalCodec _ -> KM.lookup "params" fields
 
-decodeArguments :: ParamCodec -> Object -> Either Text (Maybe Value)
-decodeArguments codec arguments = do
-  validateSchema (inputSchema codec) (Object arguments)
-  pure $ case codec of
-    NoParams -> Nothing
-    DirectObject _ -> Just (Object arguments)
-    RequiredField _ -> KM.lookup "params" arguments
-    OptionalField _ -> KM.lookup "params" arguments
+-- Inverse representation map. Validate through the same object witness before
+-- exposing fields. The runtime path only needs decodeArguments.
+encodeArguments :: ParamCodec -> Maybe Value -> Validation Object
+encodeArguments codec params = case (codec, params) of
+  (EmptyCodec, Nothing) -> check KM.empty
+  (ObjectCodec _, Just (Object fields)) -> check fields
+  (RequiredCodec _, Just field) -> check (KM.singleton "params" field)
+  (OptionalCodec _, Just field) -> check (KM.singleton "params" field)
+  (OptionalCodec _, Nothing) -> check KM.empty
+  _ -> Invalid "Parameter representation does not match the codec."
+  where
+    check = validateObject (codecSchema codec)
 
-loadRegistry :: FilePath -> IO Registry
+type role AuthorizedRequest nominal
+data AuthorizedRequest protocol = AuthorizedRequest !MethodName !(Maybe Value)
+
+data CallError = UnknownTool Text | InvalidArguments Text | ValidationExhausted deriving (Eq, Show)
+
+authorize :: Policy -> Registry protocol -> Text -> Object -> Either CallError (AuthorizedRequest protocol)
+authorize policy registry name arguments =
+  case lookupTool name registry of
+    Just tool | authorizedMethod policy (toolMethod tool) ->
+      case decodeArguments (toolCodec tool) arguments of
+        Valid params -> Right (AuthorizedRequest (toolMethod tool) params)
+        Invalid reason -> Left (InvalidArguments reason)
+        ResourceExhausted -> Left ValidationExhausted
+    _ -> Left (UnknownTool name)
+
+requestParts :: AuthorizedRequest protocol -> (Text, Maybe Value)
+requestParts (AuthorizedRequest method params) = (methodText method, params)
+
+loadRegistry :: FilePath -> IO SomeProtocol
 loadRegistry directory =
   loadDocuments directory >>= either (ioError . userError) pure . compileRegistry
 
-compileRegistry :: Documents -> Either String Registry
+compileRegistry :: Documents -> Either String SomeProtocol
 compileRegistry documents = do
   let file = "ClientRequest.json"
   root <- lookupTarget documents (file, [])
   (variantFile, union) <- resolve documents file root
   variants <- parseEither (withObject file requestVariants) union
-  foldM (addTool variantFile) Map.empty variants
+  SomeProtocol . Registry <$> foldM (addTool variantFile) Map.empty variants
   where
     addTool file registry variant = do
       RequestSpec method description params <- elaborate documents file variant
@@ -82,7 +131,7 @@ compileRegistry documents = do
       case Map.lookup name registry of
         Just previous -> failMethod ("Tool name collides with " <> T.unpack (methodText (toolMethod previous)))
         Nothing -> do
-          (codec, paramDescription) <- either failMethod Right (compileParams documents (permittedFields method) params)
+          (codec, paramDescription) <- either failMethod Right (compileParams documents (parameterPolicy method) params)
           let fallback = "Call the Codex App Server method " <> rpc <> "."
               summary = fromMaybe fallback (nonblank description <|> nonblank paramDescription)
           pure (Map.insert name (Tool name method summary codec) registry)
@@ -93,10 +142,12 @@ compileRegistry documents = do
 requestVariants :: Object -> Parser [Value]
 requestVariants o = do
   onlyFields ["$schema", "definitions", "title", "description", "$comment", "oneOf", "anyOf"] o
-  case (KM.lookup "oneOf" o, KM.lookup "anyOf" o) of
+  variants <- case (KM.lookup "oneOf" o, KM.lookup "anyOf" o) of
     (Just variants, Nothing) -> parseJSON variants
     (Nothing, Just variants) -> parseJSON variants
     _ -> fail "Expected one RPC variant union (oneOf or anyOf)"
+  when (null variants) (fail "Expected at least one RPC variant")
+  pure variants
 
 elaborate :: Documents -> FilePath -> Value -> Either String RequestSpec
 elaborate docs file raw = do
@@ -105,30 +156,10 @@ elaborate docs file raw = do
   (_, methodValue) <- resolve docs location methodSchema
   method <- parseEither (withObject "RPC method" parseMethod) methodValue >>= methodName
   forM_ identifierSchema $ \schema -> do
-    (body, definitions) <- closeSchema docs location schema
-    let allowsEveryNumber = acceptsIds definitions Set.empty body
-    unless allowsEveryNumber (Left ("Unsupported Codex request ID schema for " <> T.unpack (methodText method)))
+    closed <- closeSchema docs location schema
+    unless (acceptsIntegerIds closed) $
+      Left ("Unsupported Codex request ID schema for " <> T.unpack (methodText method))
   pure (RequestSpec method description params)
-  where
-    acceptsIds defs visited (Object o)
-      | Just (String ref) <- KM.lookup "$ref" o
-      , Just label <- T.stripPrefix "#/definitions/" ref
-      , Set.notMember label visited
-      , Just target <- KM.lookup (Key.fromText label) defs =
-          acceptsIds defs (Set.insert label visited) target
-      | all (`elem` ["type","format","title","description"]) (KM.keys o) =
-          KM.lookup "type" o `elem` [Nothing, Just (String "integer"), Just (String "number")]
-      | Just (Array choices) <- KM.lookup "anyOf" o
-      , KM.size o == 1 = any (acceptsIds defs visited) choices
-      -- Draft 7 oneOf only admits an integer if no other choice admits it.
-      | Just (Array choices) <- KM.lookup "oneOf" o
-      , KM.size o == 1 = case foldr (:) [] choices of
-          [a,b] -> stringOnly a && acceptsIds defs visited b || stringOnly b && acceptsIds defs visited a
-          _ -> False
-    acceptsIds _ _ (Bool True) = True
-    acceptsIds _ _ _ = False
-    stringOnly (Object o) = KM.lookup "type" o == Just (String "string")
-    stringOnly _ = False
 
 requestShape :: FilePath -> Object -> Parser (Value, Maybe Text, Maybe Value, ParameterSpec)
 requestShape file o = do
@@ -168,51 +199,15 @@ parseMethod o = do
         [name] -> pure name
         _ -> fail "Expected one RPC method per variant"
     _ -> fail "Expected exactly one method const or enum"
-
-compileParams :: Documents -> Maybe Object -> ParameterSpec -> Either String (ParamCodec, Maybe Text)
-compileParams _ _ Absent = pure (NoParams, Nothing)
+compileParams :: Documents -> Maybe LocalSchema -> ParameterSpec -> Either String (ParamCodec, Maybe Text)
+compileParams _ _ Absent = pure (EmptyCodec, Nothing)
 compileParams docs policy (Optional file schema) = compile docs policy file schema False
 compileParams docs policy (Required file schema) = compile docs policy file schema True
 
-compile :: Documents -> Maybe Object -> FilePath -> Value -> Bool -> Either String (ParamCodec, Maybe Text)
+compile :: Documents -> Maybe LocalSchema -> FilePath -> Value -> Bool -> Either String (ParamCodec, Maybe Text)
 compile docs policy file schema required = do
-  (location, resolved) <- resolve docs file schema
-  let description = case resolved of
-        Object fields | Just (String desc) <- KM.lookup "description" fields -> Just desc
-        _ -> Nothing
-  direct <- if required then objectOnly docs Set.empty file schema else pure False
-  (body, definitions) <- if direct then closeSchema docs location resolved else closeSchema docs file schema
-  let closed = Closed (maybe body (restrictParameters body) policy) definitions
-      codec | direct = DirectObject closed
-            | required = RequiredField closed
-            | otherwise = OptionalField closed
-  pure (codec, description)
-
--- Replace only the object's property and additional-property rules. For a
--- permitted field missing from the original properties, its original rule
--- comes from additionalProperties. All other constraints remain in place.
-restrictParameters :: Value -> Object -> Value
-restrictParameters body permitted = case body of
-  Object original
-    | not (KM.member "$ref" original)
-    , KM.lookup "type" original `elem` [Nothing, Just (String "object")] ->
-        let properties = case KM.lookup "properties" original of
-              Just (Object entries) -> entries
-              _ -> KM.empty
-            fallback = fromMaybe (Bool True) (KM.lookup "additionalProperties" original)
-            rules = KM.fromList
-              [ (key, narrowed)
-              | (key, rule) <- KM.toList permitted
-              , let narrowed = intersect (fromMaybe fallback (KM.lookup key properties)) rule
-              , narrowed /= Bool False
-              ]
-        in Object (KM.union (restriction rules) original)
-  _ -> Object (KM.insert "allOf" (toJSON [body]) (restriction permitted))
-  where
-    restriction rules = KM.fromList
-      [ "type" .= String "object", "properties" .= Object rules, "additionalProperties" .= False ]
-    intersect (Bool False) _ = Bool False
-    intersect _ (Bool False) = Bool False
-    intersect (Bool True) b = b
-    intersect a (Bool True) = a
-    intersect a b = object ["allOf" .= [a, b]]
+  upstream <- closeSchema docs file schema
+  let effective = maybe upstream (intersectPolicy upstream) policy
+      codec | required = maybe (RequiredCodec effective) ObjectCodec (objectOnly effective)
+            | otherwise = OptionalCodec effective
+  pure (codec, schemaDescription upstream)

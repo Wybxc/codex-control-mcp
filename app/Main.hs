@@ -3,7 +3,6 @@ module Main (main) where
 import Control.Exception (IOException, displayException, try)
 import Data.Aeson
 import qualified Data.ByteString.Lazy.Char8 as BL
-import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Bridge
@@ -13,7 +12,6 @@ import qualified Mcp
 import Options.Applicative
 import Schema
 import System.Exit (die)
-import Text.Read (readMaybe)
 import ToolPolicy
 
 data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource Policy
@@ -30,25 +28,23 @@ main = do
 
 run :: Command -> IO ()
 run (Status settings) =
-  Bridge.inspect settings $ \daemon running -> BL.putStrLn (encode (daemonJson daemon running))
+  Bridge.inspect settings (BL.putStrLn . encode . daemonJson)
 run (ListSchema source policy) = case source of
   LocalBundle directory -> loadRegistry directory >>= printCatalog policy
-  LiveDaemon settings -> Bridge.inspect settings $ \daemon _ -> do
-    registry <- generateRegistry settings daemon
-    verifyBinary daemon
-    printCatalog policy registry
+  LiveDaemon settings -> Bridge.inspect settings $ \daemon ->
+    generateRegistry settings daemon >>= printCatalog policy
 run (Serve (ServeConfig settings policy transport duration)) = case transport of
   Stdio -> Mcp.serveStdio settings policy duration
   Http http -> Mcp.serveHttp settings policy duration http
 
-printCatalog :: Policy -> Registry -> IO ()
-printCatalog policy registry = do
+printCatalog :: Policy -> SomeProtocol -> IO ()
+printCatalog policy protocol = withRegistry protocol $ \registry -> do
   let entry tool = object
         [ "name" .= toolName tool, "method" .= toolMethod tool
         , "description" .= toolDescription tool
         , "exposed" .= authorizedMethod policy (toolMethod tool)
         ]
-  BL.putStrLn (encode (map entry (Map.elems registry)))
+  BL.putStrLn (encode (map entry (registryTools registry)))
 
 commands :: Parser Command
 commands = hsubparser
@@ -72,14 +68,14 @@ serve = hsubparser
   )
   where
     withTransport transport = Serve <$> (ServeConfig <$> discovery <*> policyParser <*> transport <*> timeoutOption)
-    timeoutOption = option (integerOption seconds)
+    timeoutOption = option (auto >>= either readerError pure . seconds)
       (long "rpc-timeout" <> metavar "SECONDS" <> value defaultTimeout <> help "RPC response deadline (default 30 seconds)")
     http = Mcp.Http <$> endpoint
       <*> many (strOption (long "allow-origin" <> metavar "ORIGIN" <> help "Allow an exact browser Origin"))
     endpoint = Mcp.Unix <$> path "socket" "PATH" "Create an MCP HTTP socket in an owner-only directory"
            <|> Mcp.LoopbackTCP
                <$> option (eitherReader loopback) (long "host" <> metavar "ADDRESS" <> value IPv4 <> help "Loopback address (default 127.0.0.1)")
-               <*> option (integerOption port) (long "port" <> metavar "PORT" <> value defaultPort <> help "Loopback port (default 8765)")
+               <*> option (auto >>= either readerError pure . port) (long "port" <> metavar "PORT" <> value defaultPort <> help "Loopback port (default 8765)")
                <*> path "token-file" "PATH" "Read the HTTP bearer token from an owner-only file"
     loopback "127.0.0.1" = Right IPv4
     loopback "::1" = Right IPv6
@@ -110,9 +106,6 @@ policyParser = Policy <$> (buildAllow <$> many allowOption)
 
 path :: String -> String -> String -> Parser FilePath
 path name label detail = strOption (long name <> metavar label <> help detail)
-
-integerOption :: (Int -> Either String a) -> ReadM a
-integerOption build = eitherReader $ maybe (Left "Expected an integer") build . readMaybe
 
 versionOption :: Parser (a -> a)
 versionOption = infoOption ("codex-mcp " <> T.unpack version) (long "version" <> help "Print the version")
