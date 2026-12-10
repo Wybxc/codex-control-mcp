@@ -2,38 +2,31 @@ module Bridge
   ( Bridge, BridgeError (..), withBridge, listTools, callTool, inspect
   ) where
 
-import Control.Concurrent (threadDelay)
+import Config (version)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, displayException, finally, fromException, mask_, tryJust)
-import Control.Monad (when)
+import Control.Monad (unless, when)
+import Control.Retry (applyAndDelay, capDelay, defaultRetryStatus, exponentialBackoff)
 import Data.Aeson
 import Data.Aeson.Types (parseEither)
 import qualified Data.Map.Strict as Map
+import Data.IORef
 import Data.Text (Text)
 import qualified Data.Text as T
-import MCP.Server.JsonRpc (notificationMethod, requestMethod)
+import MCP.Server.JsonRpc (notificationMethod)
 import qualified Network.WebSockets as WS
 import System.IO (hPutStrLn, stderr)
 import Daemon
 import Rpc
 import Schema
+import ToolPolicy
 import Transport
 
-newtype Bridge = Bridge (TVar BridgeState)
-
-data BridgeState = BridgeState
-  { generation :: Integer
-  , active :: Maybe Connection
-  , catalog :: Maybe (Binary, Registry)
-  , starting :: Bool
-  }
-
-data Connection = Connection
-  { rpc :: Rpc
-  , version :: Text
-  , registry :: Registry
-  }
+data Bridge = Bridge Policy (TVar BridgeState)
+data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
+data LiveConnection = LiveConnection Rpc Catalog
+data Catalog = Catalog Binary Registry
 
 data BridgeError
   = Unavailable
@@ -44,50 +37,44 @@ data BridgeError
 
 withBridge :: Discovery -> Policy -> IO () -> (Bridge -> IO a) -> IO a
 withBridge settings policy publishChanged run = do
-  state <- newTVarIO (BridgeState 0 Nothing Nothing True)
-  withAsync (supervise state Nothing 1000000) $ \supervisor -> do
+  state <- newTVarIO Starting
+  withAsync (supervise state Nothing defaultRetryStatus) $ \supervisor -> do
     link supervisor
-    run (Bridge state)
+    run (Bridge policy state)
   where
-    supervise state previousError retryDelay = do
-      lastGeneration <- generation <$> readTVarIO state
-      attempt <- tryJust synchronous $ do
-        daemon <- discover settings
-        connect settings daemon $ \client actual -> do
-          cached <- catalog <$> readTVarIO state
-          tools <- case cached of
-            Just (previous, tools) | previous == binary daemon -> pure tools
-            _ -> visibleTools policy <$> generateRegistry settings daemon
-          verifyBinary daemon
-          let connection = Connection client actual tools
-          announce state daemon connection $ atomically retry
-      currentGeneration <- atomically $ do
-        modifyTVar' state (\s -> s {starting = False})
-        generation <$> readTVar state
+    supervise state previousError retryStatus = do
+      previous <- cachedCatalog <$> readTVarIO state
+      published <- newIORef False
+      attempt <- tryJust synchronous $ withValidatedConnection settings previous $ \live actual ->
+        mask_ $ do
+          let LiveConnection client catalog = live
+          atomically $ do
+            open <- rpcOpen client
+            unless open (throwSTM (userError "Codex disconnected before catalog publication"))
+            writeTVar state (Online live)
+          writeIORef published True
+          (do
+              when (registryOf catalog /= maybe Map.empty registryOf previous) publishChanged
+              hPutStrLn stderr ("codex-mcp: connected to " <> T.unpack actual)
+              atomically retry
+            ) `finally` atomically (writeTVar state (Offline (Just catalog)))
+      atomically $ do
+        current <- readTVar state
+        case current of
+          Starting -> writeTVar state (Offline Nothing)
+          _ -> pure ()
+        -- The successful publish resets the backoff even when the catalog
+        -- is reused. Reconnection after a socket failure starts at one second.
+      connected <- readIORef published
       let problem = either (Just . formatProblem . displayException) (const Nothing) attempt
-          reconnected = currentGeneration /= lastGeneration
-          delay = if reconnected then 1000000 else retryDelay
-          nextDelay = if reconnected then 1000000 else min 8000000 (retryDelay * 2)
       case problem of
-        Just message | reconnected || problem /= previousError ->
-          hPutStrLn stderr ("codex-mcp: " <> message)
+        Just message | problem /= previousError -> hPutStrLn stderr ("codex-mcp: " <> message)
         _ -> pure ()
-      threadDelay delay
-      supervise state problem nextDelay
-    announce state daemon connection hold = mask_ $ do
-      epoch <- atomically $ do
-        previous <- readTVar state
-        let epoch = generation previous + 1
-            tools = registry connection
-            changed = maybe Map.empty snd (catalog previous) /= tools
-        writeTVar state (BridgeState epoch (Just connection) (Just (binary daemon, tools)) False)
-        pure (epoch, changed)
-      let (current, changed) = epoch
-          offline s | generation s == current = s {active = Nothing}
-                    | otherwise = s
-      (when changed publishChanged >>
-       hPutStrLn stderr ("codex-mcp: connected to " <> T.unpack (version connection)) >>
-       hold) `finally` atomically (modifyTVar' state offline)
+      next <- applyAndDelay (capDelay 8000000 (exponentialBackoff 1000000))
+        (if connected then defaultRetryStatus else retryStatus)
+      case next of
+        Just status -> supervise state problem status
+        Nothing -> fail "Reconnect backoff policy ended"
 
     formatProblem = unlines . takeWhile (/= "HasCallStack backtrace:") . lines
 
@@ -96,48 +83,70 @@ withBridge settings policy publishChanged run = do
       Just _ -> Nothing
       Nothing -> Just e
 
+cachedCatalog :: BridgeState -> Maybe Catalog
+cachedCatalog Starting = Nothing
+cachedCatalog (Offline cache) = cache
+cachedCatalog (Online (LiveConnection _ catalog)) = Just catalog
+
+registryOf :: Catalog -> Registry
+registryOf (Catalog _ registry) = registry
+
+withValidatedConnection :: Discovery -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
+withValidatedConnection settings cache use = do
+  daemon <- discover settings
+  connect settings daemon $ \client actual -> do
+    let identity = binary daemon
+    catalog <- case cache of
+      Just previous@(Catalog cached _) | cached == identity -> pure previous
+      _ -> Catalog identity <$> generateRegistry settings daemon
+    verifyBinary daemon
+    use (LiveConnection client catalog) actual
+
 listTools :: Bridge -> IO [Tool]
-listTools (Bridge state) = atomically $ do
+listTools (Bridge policy state) = atomically $ do
   current <- readTVar state
-  check (not (starting current))
-  pure (maybe [] (Map.elems . snd) (catalog current))
+  case current of
+    Starting -> retry
+    _ -> pure $ filter (authorizedMethod policy . toolMethod) $
+      maybe [] (Map.elems . registryOf) (cachedCatalog current)
 
 callTool :: Int -> Bridge -> Text -> Object -> IO (Either BridgeError Value)
-callTool duration (Bridge state) name arguments = do
-  current <- atomically $ do
-    s <- readTVar state
-    check (not (starting s))
-    pure (active s)
+callTool duration (Bridge policy state) name arguments = do
+  current <- atomically $ readTVar state >>= \s -> case s of
+    Starting -> retry
+    _ -> pure s
   case current of
-    Nothing -> pure (Left Unavailable)
-    Just connection -> case Map.lookup name (registry connection) of
-      Nothing -> pure (Left (UnknownTool name))
-      Just tool -> case rpcArguments tool arguments of
-        Left e -> pure (Left (InvalidArguments e))
-        Right args -> either (Left . RpcError) Right <$>
-          rpcCall duration (rpc connection) (toolMethod tool) args
+    Online (LiveConnection client catalog) ->
+      case Map.lookup name (registryOf catalog) of
+        Just tool | authorizedMethod policy (toolMethod tool) ->
+          case decodeArguments (toolCodec tool) arguments of
+            Left reason -> pure (Left (InvalidArguments reason))
+            Right args -> either (Left . RpcError) Right <$>
+              rpcCall duration client (methodText (toolMethod tool)) args
+        _ -> pure (Left (UnknownTool name))
+    _ -> pure (Left Unavailable)
 
 inspect :: Discovery -> (Daemon -> Text -> IO ()) -> IO ()
 inspect settings run = do
   daemon <- discover settings
-  connect settings daemon (\_ actual -> run daemon actual)
+  connect settings daemon $ \_ actual -> verifyBinary daemon >> run daemon actual
 
 connect :: Discovery -> Daemon -> (Rpc -> Text -> IO ()) -> IO ()
 connect settings daemon run = withUnixWebSocket (socketPath daemon) $ \ws -> do
   let wire = RpcWire (WS.receiveData ws) (WS.sendTextData ws)
   withRpc wire report $ \client -> do
     reply <- rpcCall 5000000 client "initialize" (Just initialize)
-    result <- either (fail . ("Codex initialize failed: " <>) . show) pure reply
+    result <- either (const (fail "Codex initialize failed")) pure reply
     actual <- either fail pure (parseEither (serverVersion daemon) result)
     rpcNotify client "initialized" Nothing
     run client actual
   where
     initialize = object
-      [ "clientInfo" .= object ["name" .= String "codex_mcp_bridge", "version" .= String "0.1.0"]
+      [ "clientInfo" .= object ["name" .= String "codex_mcp_bridge", "version" .= version]
       , "capabilities" .= object ["experimentalApi" .= experimental settings]
       ]
-    report (ServerRequest req) =
-      hPutStrLn stderr ("codex-mcp: received Codex client callback " <> T.unpack (requestMethod req))
+    report (ServerRequest kind _) =
+      hPutStrLn stderr ("codex-mcp: deferred Codex callback (" <> show kind <> ")")
     report (Notification note) =
       when (notificationMethod note == "serverRequest/resolved") $
         hPutStrLn stderr "codex-mcp: Codex resolved a pending client callback"

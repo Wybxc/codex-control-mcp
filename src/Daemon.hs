@@ -12,11 +12,12 @@ import Data.Text.Encoding (encodeUtf8)
 import qualified Data.Text as T
 import Schema (Registry, loadRegistry)
 import System.Directory (canonicalizePath, findExecutable)
+import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import qualified System.Posix.Files as Posix
 import System.Posix.Types (DeviceID, FileID, FileOffset)
 import System.IO.Temp (withSystemTempDirectory)
-import System.Process (proc, readCreateProcessWithExitCode)
+import System.Process (CreateProcess (env), proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
 
 data Discovery = Discovery
@@ -116,9 +117,16 @@ identify executable = do
 
 runCli :: Int -> FilePath -> [String] -> IO Text
 runCli duration executable args = do
-  result <- timeout duration (readCreateProcessWithExitCode (proc executable args) "")
+  environment <- filter (\(key, _) -> key `elem` inherited) <$> getEnvironment
+  let child = (proc executable args) {env = Just environment}
+  result <- timeout duration (readCreateProcessWithExitCode child "")
   case result of
     Just (ExitSuccess, output, _) -> pure (T.pack output)
-    Just (ExitFailure code, _, err) -> fail $
-      unwords (executable : args) <> " failed (" <> show code <> "): " <> T.unpack (T.strip (T.pack err))
+    Just (ExitFailure code, _, _) -> fail $
+      unwords (executable : args) <> " failed (exit " <> show code <> ")"
     Nothing -> fail (unwords (executable : args) <> " timed out")
+  where
+    inherited =
+      [ "PATH", "HOME", "CODEX_HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"
+      , "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"
+      ]

@@ -1,10 +1,10 @@
-# Codex MCP Bridge
+# Codex Control MCP
 
-`codex-mcp` exposes client RPCs from the local Codex Managed Daemon as MCP tools. The bridge and official Codex clients connect to the same daemon and share threads, goals, and turns. Use the official client or CLI to install, start, and upgrade the daemon and pair it with Remote Control.
+`codex-mcp` exposes tools generated from the local Codex Managed Daemon's RPC schema. The bridge and official Codex clients share threads, goals, and turns on the same daemon. The official client or CLI manages the daemon and Remote Control pairing. An external tunnel or gateway handles remote identity and authorization.
 
-## Installation and setup
+## Installation
 
-You need macOS or Linux, GHC 9.6 or later, Cabal, a Codex CLI that supports `codex app-server daemon version`, and a running Managed Daemon. Follow the official guide to configure the daemon and Remote Control. [Managed Daemon guide](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-daemon/README.md)
+You need macOS or Linux, GHC 9.6 or later, Cabal, a Codex CLI with `codex app-server daemon version`, and a running Managed Daemon. [Managed Daemon guide](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-daemon/README.md)
 
 ```sh
 cabal build
@@ -13,97 +13,104 @@ cabal install exe:codex-mcp
 
 codex-mcp status
 codex-mcp schema list --experimental
+codex-mcp schema list --schema-dir ./schemas
 ```
 
-`status` connects to the daemon, completes the initialization handshake, and prints the socket path, running version, installed Managed Codex version, and schema generator details. `schema list` lists RPC methods, their MCP tool names, and whether each tool is exposed. Use `schema list --schema-dir DIR` to inspect an exported schema bundle offline.
+`status` discovers and connects to the daemon, verifies its running version, and reports the socket and schema generator. `schema list` shows the discovered tools and their exposure status. Use `--schema-dir` to inspect an exported bundle offline.
 
-For stdio, configure your MCP client as shown below. Make sure its `PATH` includes both executables, or specify their absolute paths.
+Use `--codex PATH` for the discovery CLI, `--managed-codex PATH` for the schema generator, and `--codex-socket PATH` for the **daemon** socket. On `serve http`, `--socket PATH` selects the **MCP HTTP** listener. `--experimental` enables experimental capabilities in the daemon handshake and schema. `--rpc-timeout SECONDS` controls how long an MCP call waits for a daemon response.
+
+## Local stdio
+
+Point the MCP client at both executables through its `PATH` or use absolute paths.
 
 ```json
 {
   "mcpServers": {
     "codex-local": {
       "command": "codex-mcp",
-      "args": ["serve", "--transport", "stdio", "--experimental"]
+      "args": ["serve", "stdio", "--experimental"]
     }
   }
 }
 ```
 
-`--codex PATH` selects the CLI used for daemon discovery. `--managed-codex PATH` overrides the discovered schema generator. `--socket PATH` connects directly to an existing socket and uses the binary selected by `--managed-codex` or `--codex` to generate schemas. Each connection checks the running version returned by the handshake. `--experimental` enables experimental capabilities in the Codex handshake and includes experimental methods in the schema.
+## OpenAI Secure MCP Tunnel
 
-## Working with threads, goals, and turns
-
-1. Call `codex_thread_list` to find a thread ID. Use `codex_thread_start` to create a thread or `codex_thread_resume` to load an existing one.
-2. Read a goal with `codex_thread_goal_get`. Use `codex_thread_goal_set` to make a user-authorized change and supply the origin field specified by the current tool schema. In Codex 0.174.0, send `threadId`, `objective`, and `origin: "user"` to set a goal on the user's behalf.
-3. Save the turn ID returned by `codex_turn_start`. Use `codex_turn_steer` to steer a running turn and `codex_turn_interrupt` to stop it. Check progress with `codex_thread_turns_list` or an official client.
-4. Once Remote Control is enabled and paired, open the same thread in the ChatGPT app to continue working with it. Use an official client subscribed to the thread to handle command approvals, file-change approvals, and input requests. When an approval is required, make sure that client is connected and has the thread open.
-
-An RPC response reports the outcome of that RPC. Codex reports turn completion separately. Canceling an MCP request stops the client from waiting. A timeout, cancellation, or disconnect can leave the outcome of a dispatched RPC unknown. Check the thread before issuing the operation again.
-
-On reconnect, the bridge checks the daemon version, regenerates tools when needed, and sends a tool-list change notification when the transport supports it. During a disconnect, clients can still display the last catalog, and calls fail with an unavailable error. Once the connection is restored, calls use the catalog associated with the new connection. Clients can receive change notifications over stdio or through HTTP transports that support MCP subscriptions. Older HTTP clients can fetch the tool list again.
-
-## Tool access policy
-
-The default allowlist exposes common thread, goal, and turn methods. Repeat `--allow RPC` to replace the default allowlist, and use `--deny RPC` to exclude specific methods. Use the slash-separated, case-sensitive RPC names from the generated schema.
+Configure a private tunnel for the intended Platform organization and ChatGPT workspace. Run the official `tunnel-client` on a machine that can reach OpenAI and the daemon. Store its control-plane key in an owner-only file outside any task workspace. Use a clean child environment as shown below. The current tunnel client launches its stdio command with the parent environment unless the command clears it. [Setup guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [Client source](https://github.com/openai/tunnel-client/blob/master/pkg/mcpclient/stdio_command.go)
 
 ```sh
-codex-mcp serve --experimental --allow thread/list --allow thread/goal/get
+tunnel-client run \
+  --control-plane.tunnel-id=tunnel_YOUR_ID \
+  --control-plane.api-key=file:/private/runtime/openai-tunnel.key \
+  --mcp.command='/usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/codex /absolute/path/codex-mcp serve stdio --codex /absolute/path/codex --allow thread/goal/get'
 ```
 
-`--allow '*'` exposes every eligible RPC. Initialization, Remote Control management, Guardian approval overrides, and test methods are reserved for the protocol or official clients. Callers share the daemon's account, sessions, and execution permissions. Issue credentials only to people or services authorized to operate that daemon. Restrict access to methods that create or resume threads, start turns, change configuration, or run commands.
+Adjust `HOME` and the executable paths to match the host. Include `CODEX_HOME` in the clean environment when using a non-default daemon installation. Use a single active tunnel client for a stdio binding. In ChatGPT, add the custom MCP server with the tunnel connection and test `codex_thread_goal_get` on a known test thread.
 
-Tool names start with `codex_`. The bridge lowercases RPC names and replaces characters other than ASCII letters and digits with underscores. A name collision prevents the catalog from loading. Required object parameters go directly under `arguments`. Other parameter shapes go under `arguments.params`. The running Codex binary generates the schemas, and the bridge preserves Draft 7 parameter constraints, relative file references, and recursive references. Unresolved references, unsupported dialects, and keywords that change reference scope produce diagnostics.
+## Cloudflare Tunnel and Access
 
-## Streamable HTTP and remote authentication
-
-HTTP binds to loopback and serves Streamable HTTP at `http://127.0.0.1:8765/mcp` by default. Use `--host ::1` for IPv6. The server authenticates MCP requests with a bearer token and validates the HTTP Host and browser Origin headers. Use `--allow-origin https://example.net` to allow a specific browser origin.
+Run Streamable HTTP on an owner-only Unix socket. Run `cloudflared` with access to that socket and configure a Cloudflare Access policy for the intended users. For an OAuth-capable MCP client, use Access Managed OAuth and have `cloudflared` verify the Access JWT with the application's audience. [Secure MCP servers](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/) · [Cloudflared origin options](https://developers.cloudflare.com/api/python/resources/zero_trust/subresources/tunnels/subresources/cloudflared/)
 
 ```sh
-(umask 077 && openssl rand -hex 32 > codex-mcp.token)
-codex-mcp serve --transport http --host 127.0.0.1 --port 8765 \
-  --token-file codex-mcp.token --experimental
+mkdir -m 700 /private/runtime/codex-mcp
+codex-mcp serve http --socket /private/runtime/codex-mcp/mcp.sock --allow thread/goal/get
 ```
 
-You can set `CODEX_MCP_TOKEN` in place of a token file. Local MCP clients that support bearer tokens can connect directly. For remote access, use an HTTPS reverse proxy that sets `Host` to `127.0.0.1:8765` and preserves MCP request headers, HTTP status codes, and SSE streaming.
+Example ingress for a locally managed tunnel. Replace the hostname, Access team, and audience with the test application's settings.
 
-For a custom MCP connection in ChatGPT, you can use an existing OAuth 2.1 authorization server. It must support the MCP authorization code flow with PKCE, publish discovery metadata, and provide a token introspection endpoint that accepts client credentials. It must also issue audience-restricted access tokens for the exact MCP resource URI. Register the bridge's introspection client so that only valid access tokens for that resource are reported as active. [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)
-
-Save the configuration below as `oauth.json` and supply `CODEX_MCP_OAUTH_SECRET` through the process environment. Each entry in `subjects` must match a `sub` returned by the authorization server's introspection endpoint.
-
-```json
-{
-  "resource": "https://mcp.example.com/mcp",
-  "issuer": "https://auth.example.com",
-  "introspectionEndpoint": "https://auth.example.com/introspect",
-  "introspectionClientId": "codex-mcp-resource-server",
-  "scope": "codex:control",
-  "subjects": ["authorized-user-id"]
-}
+```yaml
+ingress:
+  - hostname: mcp.example.com
+    service: unix:/private/runtime/codex-mcp/mcp.sock
+    originRequest:
+      httpHostHeader: localhost
+      access:
+        required: true
+        teamName: YOUR_TEAM
+        audTag:
+          - YOUR_ACCESS_APPLICATION_AUDIENCE
+  - service: http_status:404
 ```
+
+Connect an authorized MCP client to `https://mcp.example.com/mcp`, then check that an unauthorized request is rejected and an authorized client can read the test goal. For service-to-service checks use an Access service token and a **Service Auth** policy. Use the client OAuth flow to verify user authorization separately. [Access service tokens](https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/)
+
+A general HTTPS gateway can use loopback TCP instead. It must attach a backend bearer token **after** authenticating the caller. Configure header translation in the authenticated gateway. For an HTTP origin with backend authentication, preserve SSE and set the upstream `Host` to the bridge's loopback address and port.
 
 ```sh
-codex-mcp serve --transport http --oauth-config oauth.json --experimental
+(umask 077 && openssl rand -hex 32 > /private/runtime/codex-mcp/bridge.token)
+codex-mcp serve http --port 8765 --token-file /private/runtime/codex-mcp/bridge.token
 ```
 
-The HTTPS proxy should forward `/mcp` and `/.well-known/oauth-protected-resource/mcp` to the same loopback backend, preserve the client's `Authorization` header, and pass through SSE. This Caddy example assumes the domain points to an HTTPS endpoint you control.
+TCP defaults to `127.0.0.1:8765` and requires the token on MCP requests. Use `--host ::1` for IPv6. The MCP endpoint path is `/mcp`. For an intentional browser-based client, allow its exact origin with `--allow-origin`.
 
-```caddyfile
-mcp.example.com {
-    @bridge path /mcp /.well-known/oauth-protected-resource/mcp
-    reverse_proxy @bridge 127.0.0.1:8765 {
-        header_up Host 127.0.0.1:8765
-        flush_interval -1
-    }
-}
+## Tools and access policy
+
+The default policy exposes common thread, goal, and turn methods. Repeat `--allow RPC` to replace the default list. `--allow '*'` selects all methods reviewed as eligible. `--deny RPC` excludes a method from either list. Use exact RPC names from `schema list`.
+
+```sh
+codex-mcp serve stdio --allow thread/list --allow thread/goal/get
 ```
 
-The bridge publishes protected resource metadata and validates each access token's active status, audience, scope, and subject. In ChatGPT, select OAuth and enter the public MCP URL configured above.
+The bridge checks the policy both when listing and when calling tools. Direct shell, filesystem, configuration, account administration, and approval RPCs are outside the eligible set. Thread and turn creation use the daemon's existing execution settings. The bridge rejects per-call overrides for permissions, sandbox, workspace roots, provider, and other execution-context fields. Turn tools accept text input. Published tool schemas incorporate these restrictions and the compiler checks calls against the same schemas.
 
-An existing authentication gateway can also handle OAuth discovery and user-level authorization at the proxy. After authorizing a request, it can replace the upstream credentials with a bearer token shared only by the gateway and the bridge. Configure the bridge in bearer-token mode for this setup. [ChatGPT plugin authentication](https://developers.openai.com/plugins/build/auth) · [Add a custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+1. Find a thread ID with `codex_thread_list`. Use `codex_thread_start` to create a thread or `codex_thread_resume` to load an existing one.
+2. Read a goal with `codex_thread_goal_get`. For a user-authorized change, call `codex_thread_goal_set` with the origin specified by the current schema. Codex 0.174.0 uses `origin: "user"`.
+3. Save the turn ID returned by `codex_turn_start`. Use `codex_turn_steer` to steer a running turn and `codex_turn_interrupt` to stop it. Use `codex_thread_turns_list` or an official client to check progress.
+4. With official Remote Control paired, open the same thread in ChatGPT. Handle approvals and input requests in an official client subscribed to that thread.
 
-## Verification
+## Security boundary
 
-`cabal test` covers OAuth audience, identity, and scope checks, JSON-RPC encoding and decoding, tool generation, recursive and cross-file schema references, access policy, out-of-order responses, approval handling by official clients, timeouts, cancellation, and disconnect cleanup.
+Keep bearer files, tunnel secrets, sockets, and daemon state outside task workspaces. The bridge passes a small allowlist of discovery variables to Codex CLI children. Dedicated tunnel and bridge credentials stay out of that environment. HTTP identity headers supplied by callers confer no authorization. TCP connections require a bearer token. Unix HTTP relies on operating-system access to the owner-only socket directory.
 
-For end-to-end verification, run `status` to check the running version, then operate on the same test thread from an MCP client and through official Remote Control. To check recovery after a restart or upgrade, perform the maintenance using the official Codex tooling, then list the tools again and read the same thread.
+The bridge and the daemon have independent entry points. Protect the Managed Daemon socket and its parent directory with OS permissions, a task sandbox, or a separate service identity. The daemon socket can be reached directly by anything that the OS permits to connect. The tested macOS workspace-write sandbox denied a direct connection with either network setting. Verify the policy on each deployment host. Owner-only files and bearer tokens share the trust boundary of unrestricted same-UID code. Root and kernel access are outside the application boundary.
+
+The bridge admits up to 32 pending daemon calls per connection, bounds the send and notification queues, and applies HTTP concurrency and body limits. Treat the stdio pipe as trusted process I/O and apply connection limits and timeouts at remote ingress.
+
+## Protocol scope and verification
+
+The compiler supports the Draft 7 constructs used in current Codex bundles, including recursive and relative cross-file references. It rejects unknown constraints in supported envelope and parameter positions. Formats are annotations. Required objects pass through directly, other parameter values use the `params` field, and an omitted field remains distinct from an explicit null. Calls are checked against the current published schema. A schema cannot detect every semantic change to an RPC across versions.
+
+The MCP SDK provides transports and JSON-RPC message types. Warp can serve the SDK's WAI application on a pre-bound Unix socket. The `json-rpc` runtime exposes a disconnect result without the bridge's queued-versus-possibly-sent distinction. The small STM runtime records that distinction at the writer's claim point. `network-uri` resolves bundle-relative URIs. The reviewed JSON Pointer packages target Aeson 1 or Text 1. The reviewed schema validators target Draft 4, 2020-12, or older Aeson releases. The bridge therefore implements a bounded Draft 7 profile using Aeson. [JSON-RPC](https://hackage.haskell.org/package/json-rpc) · [JSON Pointer](https://hackage.haskell.org/package/json-pointer-aeson) · [Draft 4 validator](https://hackage.haskell.org/package/hjsonschema) · [2020-12 validator](https://hackage.haskell.org/package/jsonschema)
+
+`cabal test` covers codec properties, references, policy, concurrent replies, timeout and cancellation, capacity, and disconnect cleanup. For a deployment smoke test, read a disposable thread's goal through each configured transport. Stop waiting for a canceled MCP call and use `codex_turn_interrupt` when you intend to stop a turn. After a lost response, check the thread before repeating an operation that may have executed. On reconnect, the bridge checks the binary identity and publishes a new catalog when needed. It never resends a request from the previous connection.
