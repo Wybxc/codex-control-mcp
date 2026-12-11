@@ -17,7 +17,7 @@ To upgrade, run `brew update && brew upgrade codex-mcp`.
 <details>
 <summary>Install from source</summary>
 
-Requires GHC 9.6 or later, Cabal, and Git.
+Requires GHC 9.6 or later, Cabal, and Git. Events also need `/usr/bin/curl` for HTTPS callbacks.
 
 ```sh
 git clone https://github.com/Wybxc/codex-control-mcp.git
@@ -194,6 +194,38 @@ codex-mcp serve http --port 8765 --token-file "$HOME/.codex-mcp/bridge.token"
 ```
 
 The endpoint is `http://127.0.0.1:8765/mcp`. The gateway must authenticate callers before attaching the backend bearer token and preserve streaming responses and the upstream loopback Host header.
+
+## Watch Codex with ChatGPT
+
+Enable Events only on a private bridge dedicated to one trusted account. Create a persistent directory that only the bridge user can access:
+
+```sh
+mkdir -m 700 "$HOME/.codex-mcp-events"
+```
+
+Add `--private-events-state /absolute/path/to/.codex-mcp-events` to your bridge's `serve stdio` or `serve http` arguments. Run a single bridge per state directory. The directory stores subscriptions and webhook signing keys, so keep it outside directories shared with other users. Use a private Tunnel or an authenticated HTTP gateway. The host needs outbound HTTPS and `/usr/bin/curl` for callback verification and delivery.
+
+Rescan the MCP server in your ChatGPT plugin and check that the Events section appears. In a Work chat on the web, in desktop Work with Cloud selected, or with a dot, ask to subscribe and specify what to do when an event arrives. For example:
+
+> Watch all conversations visible through this Codex bridge for `codex.turn.finished` and `codex.turn.needs_attention`. Tell me which conversation changed. Look up details only when needed, and leave approvals and task creation to me.
+
+| Event | Filters |
+| --- | --- |
+| `codex.turn.finished` | `threadId` and `statuses` (`completed`, `failed`, `interrupted`) |
+| `codex.turn.needs_attention` | `threadId` and `kinds` (`approval`, `user_input`) |
+| `codex.turn.started` | `threadId` |
+| `codex.turn.progress` | `threadId`, `kinds` (`plan_updated`, `item_completed`), and `itemTypes` for item events |
+| `codex.native.item.started` | `threadId` and `itemTypes` from the event catalog |
+
+Leaving out `threadId` matches every conversation the bridge can observe on its connected daemon. For quieter progress, subscribe to `plan_updated` for one thread. A plan event reports counts of plan steps. Progress and native item starts are limited to one event per subscription every 10 seconds. Use the thread and turn IDs with the regular read tools for details. If the responding agent also starts Codex tasks, restrict the subscription to the threads it should watch to avoid triggering itself.
+
+The bridge uses live notifications for attached conversations and checks recent turns for other loaded conversations after thread status changes. Other Codex clients must use the same daemon. Brief tasks without recoverable history, events during a disconnect, and progress on unattached conversations may be missed. An attention event means Codex reported a request or a waiting state. Open the conversation in the client that owns the request to act on it. `codex_help` shows which event types the current daemon supports and which have been observed.
+
+ChatGPT renews subscriptions before expiration. The bridge grants up to 24 hours per renewal and restores subscriptions after a restart. Events wait in a 256-entry memory queue that drops the oldest entry when full. A temporary webhook failure gets at most three attempts with the same event ID. Delivery attempts stop once the event is 45 seconds old. Bursts, bridge restarts, disconnects, Codex routing gaps, or exhausted retries can cause missed notifications, including completion and attention notifications. A retry can produce a duplicate. Use Codex state and history to confirm outcomes, subject to the ephemeral history limits above.
+
+Ask ChatGPT to stop monitoring to remove a subscription. To revoke all subscriptions immediately, stop the bridge and remove its private event state.
+
+See the [ChatGPT MCP Events guide](https://developers.openai.com/plugins/build/mcp-events) for plugin setup and verification.
 
 ## Security
 

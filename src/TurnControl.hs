@@ -15,7 +15,7 @@ import Data.List (find)
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
-import MCP.Server.JsonRpc (errorCode, errorMessage)
+import JsonRpc (errorCode, errorMessage)
 import Rpc
 import Schema
 import System.Timeout (timeout)

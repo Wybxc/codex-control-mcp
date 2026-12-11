@@ -1,15 +1,1 @@
 packages: .
-
--- mcp-server 0.3.0.2 nests legacy initialize instructions under serverInfo.
--- Pin the release's source with its Hackage crypton bound revision and move
--- the instructions to the result root.
-source-repository-package
-  type: git
-  location: https://github.com/drshade/haskell-mcp-server.git
-  tag: 6b58705eae1be40ad7fb674adc2239d0a27122cb
-  post-checkout-command:
-    sh -ec
-    "awk \"$1\" \"$2\" > \"$2.tmp\"; mv \"$2.tmp\" \"$2\""
-    patch-initialize
-    "/^        , \"instructions\" .= serverInstructions/ { field = substr($0, 5); next } { print } field && /^        ]$/ { print field; field = \"\" }"
-    src/MCP/Server/Protocol.hs

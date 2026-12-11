@@ -9,7 +9,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import qualified MCP.Server as MCP
+import MCP.Tools (Tool (..))
 import Schema (Selection (..), controlSelection, executableRegistry, registryTools)
 import ToolPolicy
 import qualified TurnControl as Turn
@@ -18,8 +18,8 @@ helpName, helpDescription :: Text
 helpName = "codex_help"
 helpDescription = "Show Bridge and Codex versions, connection status, and upstream docs. Pass exact MCP tool names or native RPC names to check multiple controls and their availability in one call."
 
-helpTool :: MCP.ToolDefinition
-helpTool = MCP.mkToolDefinition helpName helpDescription (MCP.schema (MCP.SchemaRaw fields))
+helpTool :: Tool
+helpTool = Tool helpName helpDescription fields
   where
     fields = KM.fromList
       [ "type" .= String "object"

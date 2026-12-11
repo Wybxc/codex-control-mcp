@@ -16,8 +16,9 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Documentation as Docs
+import qualified EventsTests
 import GHC.Conc (BlockReason (BlockedOnSTM), ThreadStatus (ThreadBlocked), threadStatus)
-import MCP.Server.JsonRpc
+import JsonRpc
 import Rpc
 import Schema
 import SchemaDocument
@@ -34,7 +35,8 @@ import qualified TurnObserver as Turn
 
 main :: IO ()
 main = defaultMain $ testGroup "bridge"
-  [ testCase "legacy CLI permission options are rejected" testLegacyOptions
+  [ EventsTests.tests
+  , testCase "legacy CLI permission options are rejected" testLegacyOptions
   , testGroup "MCP documentation"
       [ testCase "starting, offline, and empty catalogs have honest help" testHelpStates
       , testCase "exact batch help shares links and reports compatibility" testHelpBatch
@@ -199,6 +201,24 @@ testMcpDocumentation = withCreateProcess fixture $ \childIn childOut _ _ -> case
           String markdown -> hasText "0 executable remote controls" markdown
           _ -> assertFailure "Expected Markdown help text"
       _ -> assertFailure "Expected a single help content block"
+    let metadata version = object ["_meta" .= object
+          ["io.modelcontextprotocol/protocolVersion" .= (version :: Text),
+           "io.modelcontextprotocol/clientInfo" .= object ["name" .= String "modern", "version" .= String "1"],
+           "io.modelcontextprotocol/clientCapabilities" .= object []]]
+    send "server/discover" (Just (metadata "2026-07-28")) (Just 4)
+    result "supportedVersions" 4 >>= (@?= toJSON [String "2026-07-28"])
+    send "tools/list" (Just (metadata "2026-07-28")) (Just 5)
+    result "resultType" 5 >>= (@?= String "complete")
+    send "server/discover" (Just (metadata "2099-01-01")) (Just 6)
+    unsupported <- receive 6 >>= get "error"
+    case unsupported of
+      Object e -> get "code" e >>= (@?= Number (-32022))
+      _ -> assertFailure "Expected a protocol version error"
+    send "events/list" (Just (metadata "2026-07-28")) (Just 7)
+    disabled <- receive 7 >>= get "error"
+    case disabled of
+      Object e -> get "code" e >>= (@?= Number (-32601))
+      _ -> assertFailure "Expected Events to require opt-in"
   _ -> assertFailure "Failed to open MCP stdio pipes"
   where
     fixture = (proc "codex-mcp" ["serve", "stdio", "--codex", "/dev/null/codex"])
@@ -663,7 +683,7 @@ invalid _ = False
 
 testDialect :: IO ()
 testDialect = do
-  let method params = JsonRpcMessageRequest (JsonRpcRequest "2.0" (RequestIdNumber 5) "turn/start" params)
+  let method params = JsonRpcMessageRequest (JsonRpcRequest (RequestIdNumber 5) "turn/start" params)
   forM_ [Nothing, Just Null] $ \params ->
     decodeCodex (encodeCodex (method params)) @?= Right (method params)
   eitherDecode (encodeCodex (method (Just Null))) @?= Right
