@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name: codex-mcp
-version: 0.1.0.0
+version: 0.2.0.0
 synopsis: MCP bridge for the Codex Managed App Server
 license: Apache-2.0
 license-file: LICENSE
@@ -29,8 +29,8 @@ library
 library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, Rpc, Schema, SchemaDocument
-  other-modules: Paths_codex_mcp, McpHttp, ToolPolicy, Transport
+  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, Rpc, Schema, SchemaDocument, TurnObserver
+  other-modules: Paths_codex_mcp, McpHttp, ToolPolicy, Transport, TurnControl
   autogen-modules: Paths_codex_mcp
   build-depends:
     async, containers, crypton >=2 && <3, directory, filepath, http-types,
@@ -43,6 +43,8 @@ executable codex-mcp
   hs-source-dirs: app
   main-is: Main.hs
   ghc-options: -threaded -rtsopts
+  if os(darwin)
+    ghc-options: -optl-Wl,-no_exported_symbols
   build-depends: codex-mcp, optparse-applicative
 
 test-suite bridge-tests

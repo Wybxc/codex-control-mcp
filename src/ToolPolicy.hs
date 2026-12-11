@@ -59,13 +59,13 @@ controlMethods = Map.fromList
   [ native "thread/list" (Just "list-threads-with-pagination--filters")
       "Find stored threads. Use data[].id as threadId and pass nextCursor as cursor for more results. Set archived to true to find archived threads."
   , native "thread/read" (Just "read-a-stored-thread-without-resuming")
-      "Read a stored thread by threadId without resuming it. Check thread.status. Prefer codex_thread_turns_list for turn progress, or set includeTurns to true on versions without turn pagination."
+      "Read a stored thread by threadId without resuming it. Check thread.status. Use codex_turn_wait for a specific turn, or includeTurns on legacy stored threads. Ephemeral history is unavailable."
   , native "thread/loaded/list" (Just "list-loaded-threads")
       "List thread IDs currently loaded by Codex. Use codex_thread_list to find stored threads outside the loaded set."
   , native "thread/turns/list" (Just "list-thread-turns")
-      "Read a thread’s turn history by threadId. Inspect data[].id and data[].status for progress or the active turn ID. Pass nextCursor as cursor for older turns."
+      "Page stored turn history by threadId. Pass nextCursor as cursor for older turns. Use codex_turn_wait for a specific turn, including ephemeral turns observed by this bridge."
   , native "thread/items/list" (Just "list-thread-items")
-      "List thread items by threadId, optionally within a turnId. Pass nextCursor as cursor for more results."
+      "Page stored thread items where supported. Use codex_thread_turns_list for stored turns or codex_turn_wait for the final answer."
   , native "thread/items/read" (Just "list-thread-items")
       "Read specific stored items by threadId, turnId, and itemIds. Use codex_thread_items_list to find item IDs."
   , native "project/list" Nothing
@@ -83,7 +83,7 @@ controlMethods = Map.fromList
   , native "thread/goal/get" goal
       "Read the persistent Goal for a threadId. Use thread or turn state to monitor an individual task."
   , native "turn/interrupt" (Just "interrupt-a-turn")
-      "Request interruption using threadId and the active turnId. Check codex_thread_turns_list for the final status. Interruption does not undo effects."
+      "Request interruption using threadId and the active turnId. Check codex_turn_wait for the final status. Interruption does not undo effects."
   -- Explicit cwd can persist project trust on the native start path.
   -- projectId associates an existing project; model uses the native provider.
   , restricted "thread/start" thread
@@ -95,13 +95,13 @@ controlMethods = Map.fromList
       (fields
       [threadId, ("excludeTurns", nullable booleanValue), ("initialTurnsPage", nullable initialTurnsPage)])
   , restricted "turn/start" (Just "start-a-turn")
-      "Submit a task to a started or resumed threadId. Use input items with type text and a text field. Save the returned turn.id and poll codex_thread_turns_list for completion."
+      "Submit text input to an existing threadId, or omit threadId on compatible schemas to create a normal thread. Set waitMs up to 15000 to also wait for the answer. Save threadId and turnId for codex_turn_wait."
       (fields
       [ threadId, clientMessage, ("model", nullable stringValue), ("effort", nullable stringValue)
       , ("outputSchema", anyValue), ("input", textInput)
       ])
   , restricted "turn/steer" (Just "steer-an-active-turn")
-      "Send additional text input to an active turn. Supply threadId and set expectedTurnId to the active turn ID. Poll codex_thread_turns_list for the returned turnId."
+      "Send additional text input to an active turn. Supply threadId and set expectedTurnId to the active turn ID. Use codex_turn_wait for the returned turnId."
       (fields [threadId, ("expectedTurnId", stringValue), clientMessage, ("input", textInput)])
   -- The native user origin records explicit human action. Forward only
   -- automatic provenance (or absence) through this shared endpoint.

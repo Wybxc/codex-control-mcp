@@ -1,6 +1,7 @@
 module Rpc
   ( RpcWire (..), RpcEvent (..), Outcome (..), FailureReason (..)
-  , Connection, withConnection, connectionOpen
+  , Connection, withConnection, connectionOpen, turnObserver
+  , MethodAvailability (..), methodAvailability
   , initialize, initialized, dispatch, encodeCodex, decodeCodex
   ) where
 
@@ -14,10 +15,12 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseEither)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.IntMap.Strict as Pending
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import MCP.Server.JsonRpc
 import Schema (AdmittedRequest, requestParts)
 import System.Timeout (timeout)
+import TurnObserver (Observer, newObserver, observeMessage)
 
 data RpcWire = RpcWire
   { receive :: IO BL.ByteString
@@ -39,10 +42,17 @@ data Connection = Connection
   , nextId :: TVar Int
   , outgoing :: TBQueue Outgoing
   , events :: TBQueue RpcEvent
+  , turnObserver :: Observer
+  , availability :: TVar (Map.Map Text MethodAvailability)
   }
 
+data MethodAvailability = Confirmed | MethodUnsupported Text deriving (Eq, Show)
+
+methodAvailability :: Connection -> STM (Map.Map Text MethodAvailability)
+methodAvailability = readTVar . availability
+
 type Reply = TMVar (Outcome Value)
-data Pending = Queued Text (Maybe Value) Reply | Claimed Reply
+data Pending = Queued Text (Maybe Value) Reply | Claimed Text Reply
 data Outgoing = SendRequest Int | SendNotification JsonRpcNotification (TMVar ())
 
 encodeCodex :: JsonRpcMessage -> BL.ByteString
@@ -92,7 +102,7 @@ decodeCodex bytes = eitherDecode bytes >>= parseEither (withObject "Codex JSON-R
 withConnection :: RpcWire -> (RpcEvent -> IO ()) -> (Connection -> IO ()) -> IO ()
 withConnection wire report run = do
   connection <- atomically $ Connection <$> newTVar (Just Pending.empty) <*> newTVar 1
-                         <*> newTBQueue 64 <*> newTBQueue 128
+                         <*> newTBQueue 64 <*> newTBQueue 128 <*> newObserver <*> newTVar Map.empty
   let workers = race_ (reader wire connection) (writer wire connection) `finally` atomically (disconnectAll connection)
       reports = forever (atomically (readTBQueue (events connection)) >>= report)
   withAsync reports $ \_ -> race_ workers (run connection)
@@ -155,7 +165,7 @@ claimRequest connection i = do
   active <- readTVar (pending connection)
   case active of
     Just current | Just (Queued method params reply) <- Pending.lookup i current -> do
-      writeTVar (pending connection) (Just (Pending.insert i (Claimed reply) current))
+      writeTVar (pending connection) (Just (Pending.insert i (Claimed method reply) current))
       pure (Just (JsonRpcRequest "2.0" (RequestIdNumber i) method params))
     _ -> pure Nothing
 
@@ -165,10 +175,16 @@ resolveRequest :: Connection -> Int -> Outcome Value -> STM ()
 resolveRequest connection i result = do
   active <- readTVar (pending connection)
   forM_ active $ \current -> case Pending.lookup i current of
-    Just (Claimed reply) -> do
+    Just (Claimed method reply) -> do
       writeTVar (pending connection) (Just (Pending.delete i current))
+      case result of
+        Responded _ -> record method Confirmed
+        Rejected err | errorCode err == -32601 -> record method (MethodUnsupported (errorMessage err))
+        _ -> pure ()
       putTMVar reply result
     _ -> pure ()
+  where
+    record method = modifyTVar' (availability connection) . Map.insert method
 
 expireRequest :: Connection -> Int -> STM (Outcome Value)
 expireRequest connection i = do
@@ -186,11 +202,11 @@ disconnectAll connection = do
   active <- stateTVar (pending connection) (,Nothing)
   forM_ active $ mapM_ $ \entry -> case entry of
     Queued _ _ reply -> putTMVar reply (terminal entry Disconnected)
-    Claimed reply -> putTMVar reply (terminal entry Disconnected)
+    Claimed _ reply -> putTMVar reply (terminal entry Disconnected)
 
 terminal :: Pending -> FailureReason -> Outcome a
 terminal (Queued _ _ _) = NotDispatched
-terminal (Claimed _) = Indeterminate
+terminal (Claimed _ _) = Indeterminate
 
 ensureConnected :: Connection -> STM ()
 ensureConnected connection =
@@ -219,8 +235,8 @@ reader wire connection = forever $ do
       resolveRequest connection i (maybe (Responded (maybe Null id (responseResult response))) Rejected (responseError response))
     -- A response can resolve a callback for every client in a shared session.
     -- Leave approvals, credentials and unknown requests to the owning client.
-    JsonRpcMessageRequest _ -> publish DeferredServerRequest
-    JsonRpcMessageNotification note -> publish (Notification note)
+    JsonRpcMessageRequest _ -> observeMessage (turnObserver connection) message >> publish DeferredServerRequest
+    JsonRpcMessageNotification note -> observeMessage (turnObserver connection) message >> publish (Notification note)
     _ -> pure ()
   where
     publish event = writeTBQueue (events connection) event `orElse` pure ()

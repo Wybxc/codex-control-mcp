@@ -29,6 +29,7 @@ import System.Timeout (timeout)
 import Test.Tasty hiding (after)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import qualified Test.Tasty.QuickCheck as QC
+import qualified TurnObserver as Turn
 
 main :: IO ()
 main = defaultMain $ testGroup "bridge"
@@ -66,6 +67,8 @@ main = defaultMain $ testGroup "bridge"
       , localTest "pre-claim withdrawal prevents a write" testWithdrawal
       , localTest "disconnect cleanup, new session and no replay" testDisconnect
       , localTest "pending admissions are bounded" testCapacity
+      , localTest "turn events race with acknowledgement, remain isolated and survive timeout" testTurnObservation
+      , localTest "backend capabilities are definitive only for this connection" testCapabilities
       ]
   ]
   where
@@ -120,7 +123,7 @@ testHelpStates = do
     helpText <- expectRight (Docs.help False snapshot KM.empty)
     mapM_ (`hasText` helpText) [state <> " · Stable", "Last verified Codex unavailable", "0 executable remote controls",
                               "https://learn.chatgpt.com/docs/app-server.md"]
-  let report actual = expectRight (Docs.help True (OnlineSnapshot actual compilation) KM.empty)
+  let report actual = expectRight (Docs.help True (OnlineSnapshot actual compilation Map.empty) KM.empty)
   known <- report "0.175.0"
   mapM_ (`hasText` known) ["Online · Experimental", "0 executable remote controls",
                           "https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/README.md"]
@@ -137,15 +140,15 @@ testHelpBatch = do
       args = KM.singleton "tools" $ toJSON (["thread/start", "codex_thread_start", "thread/resume", "absent-tool",
                                             "thread/read", "codex_help"] :: [Text])
   compilation <- expectRight (compileCatalog docs)
-  online <- expectRight (Docs.help False (OnlineSnapshot "0.175.0" compilation) args)
-  mapM_ (`hasText` online) ["thread/start · codex_thread_start", "1 executable remote control", "Available. Create a thread",
+  online <- expectRight (Docs.help False (OnlineSnapshot "0.175.0" compilation Map.empty) args)
+  mapM_ (`hasText` online) ["thread/start · codex_thread_start", "1 executable remote control", "Declared and exposed. Backend availability unknown. Create a thread",
                            "absent from the Codex schema", "Unsupported schema keyword pattern", "Unknown tool at tools[3]",
                            "Available locally"]
   T.count "thread/start · codex_thread_start" online @?= 1
   T.count "https://learn.chatgpt.com/docs/app-server#start-or-resume-a-thread" online @?= 1
   cached <- expectRight (Docs.help True (OfflineSnapshot (Just ("0.175.0", compilation))) args)
   mapM_ (`hasText` cached) ["Offline · Experimental", "Last verified Codex 0.175.0", "0 executable remote controls",
-                           "available in the last verified catalog", "incompatible with the Codex schema"]
+                           "exposed in the last verified catalog", "declared but unexposed due to schema incompatibility"]
   assertBool "An invalid help argument was accepted" (isLeft (Docs.help False StartingSnapshot (KM.singleton "tools" Null)))
 
 testMcpDocumentation :: IO ()
@@ -175,7 +178,12 @@ testMcpDocumentation = withCreateProcess fixture $ \childIn childOut _ _ -> case
     result "instructions" 1 >>= (@?= String Docs.instructions)
     send "notifications/initialized" Nothing Nothing
     send "tools/list" (Just (object [])) (Just 2)
-    result "tools" 2 >>= (@?= toJSON [Docs.helpTool])
+    discovered <- result "tools" 2
+    case fromJSON discovered of
+      Success [help, Object waitTool] -> do
+        help @?= toJSON Docs.helpTool
+        KM.lookup "name" waitTool @?= Just (String "codex_turn_wait")
+      _ -> assertFailure "Expected the offline help and wait tools"
     send "tools/call" (Just (object ["name" .= String "codex_help", "arguments" .= object []])) (Just 3)
     response <- result "content" 3
     case fromJSON response of
@@ -308,7 +316,7 @@ testControlCatalog = do
   rowStatus report "thread/resume" @?= ["unsupported"]
   rowStatus report "thread/name/set" @?= ["unsupported"]
   rowStatus report "project/list" @?= ["missing"]
-  take 1 diagnostics @?= ["2 controls available, 4 incompatible, 14 missing"]
+  take 1 diagnostics @?= ["2 controls exposed, 4 incompatible, 14 missing"]
   length diagnostics @?= 5
   assertBool "Startup diagnostics logged an excluded RPC" (all (not . T.isInfixOf "command/exec") diagnostics)
   assertBool "Missing reason for the unsupported constraint"
@@ -323,7 +331,7 @@ testEmptyCatalog = do
   rowStatus report "thread/start" @?= ["unsupported"]
   rowStatus report "thread/read" @?= ["missing"]
   take 2 (catalogDiagnostics compilation) @?=
-    [ "0 controls available, 1 incompatible, 19 missing"
+    [ "0 controls exposed, 1 incompatible, 19 missing"
     , "connected, but no compatible control tools are available"
     ]
 
@@ -784,3 +792,79 @@ testCapacity = withRequests $ \first second -> do
       atomically (writeTQueue rx (Left "fixture disconnected"))
       results <- wait batch
       assertBool "Disconnect left pending calls" (all (== Indeterminate Disconnected) results)
+
+testTurnObservation :: IO ()
+testTurnObservation = do
+  WireFixture wire rx tx <- newWireFixture
+  withTestConnection wire (const (pure ())) $ \connection worker -> do
+    let observer = turnObserver connection
+        deliver bytes = atomically (writeTQueue rx (Right bytes))
+        thread text = expectRight (eitherDecode (encode (String text)))
+        view key = atomically $ Turn.renderTurn key Turn.Snapshot <$> Turn.readTurn observer key <*> pure Nothing
+        waitReady key = atomically $ do
+          current <- Turn.readTurn observer key >>= maybe retry pure
+          maybe retry pure (Turn.observationReady current)
+        status (Object fields) = KM.lookup "status" fields
+        status _ = Nothing
+        field (Object fields) name = KM.lookup name fields
+        field _ _ = Nothing
+    a <- thread "a"
+    b <- thread "b"
+    x <- thread "x"
+    y <- thread "y"
+    let first = Turn.TurnKey a x
+        second = Turn.TurnKey b y
+    Turn.watchSubmission observer a $ Turn.watchSubmission observer b $ do
+      deliver "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"b\",\"turn\":{\"id\":\"y\",\"status\":\"inProgress\",\"items\":[]}}}"
+      deliver "{\"id\":\"approval\",\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"b\",\"turnId\":\"y\",\"itemId\":\"i\"}}"
+      waitReady second >>= (@?= Turn.NeedsAttention)
+      view second >>= \v -> field v "action" @?= Just (String "Open this thread in an official Codex client to respond.")
+      atomically (isEmptyTQueue tx) >>= assertBool "Observer wrote a callback response"
+      deliver "{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"b\",\"requestId\":\"approval\"}}"
+      deliver "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"a\",\"turnId\":\"x\",\"item\":{\"type\":\"agentMessage\",\"text\":\"answer A\",\"phase\":\"final_answer\"}}}"
+      deliver "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"a\",\"turn\":{\"id\":\"x\",\"status\":\"completed\",\"items\":[]}}}"
+      waitReady first >>= (@?= Turn.FinishedWaiting)
+      let ack = object ["turn" .= object ["id" .= String "x", "status" .= String "inProgress", "items" .= ([] :: [Value])]]
+      maybe (fail "Invalid fixture acknowledgement") (atomically . Turn.rememberTurn observer a) (Turn.parseStartedTurn ack)
+      view first >>= \v -> do
+        status v @?= Just (String "completed")
+        field v "finalMessage" @?= Just (String "answer A")
+      view second >>= \v -> do
+        status v @?= Just (String "inProgress")
+        field v "pendingRequests" @?= Just (toJSON ([] :: [Value]))
+        field v "finalMessage" @?= Just Null
+      timeout 10000 (waitReady second) >>= (@?= Nothing)
+      deliver "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"b\",\"turn\":{\"id\":\"y\",\"status\":\"interrupted\",\"items\":[]}}}"
+      waitReady second >>= (@?= Turn.FinishedWaiting)
+      view second >>= ((@?= Just (String "interrupted")) . status)
+    atomically (writeTQueue rx (Left "fixture disconnected"))
+    _ <- waitCatch worker
+    WireFixture fresh _ _ <- newWireFixture
+    withTestConnection fresh (const (pure ())) $ \next _ ->
+      atomically (Turn.readTurn (turnObserver next) first) >>= \cached ->
+        assertBool "The new connection inherited stale observations" (maybe True (const False) cached)
+
+testCapabilities :: IO ()
+testCapabilities = withRequests $ \first second -> do
+  WireFixture wire rx tx <- newWireFixture
+  let reject i code = atomically (writeTQueue rx (Right (encodeCodex
+        (JsonRpcMessageResponse (makeErrorResponse i (JsonRpcError code "fixture rejection" Nothing))))))
+  withTestConnection wire (const (pure ())) $ \connection _ -> do
+    withAsync (dispatch 3 connection first) $ \call -> do
+      i <- requestId <$> nextRequest tx
+      reject i (-32601)
+      _ <- wait call
+      pure ()
+    withAsync (dispatch 3 connection second) $ \call -> do
+      i <- requestId <$> nextRequest tx
+      reject i (-32600)
+      _ <- wait call
+      pure ()
+    atomically (methodAvailability connection) >>= (@?= Map.singleton "thread/list" (MethodUnsupported "fixture rejection"))
+    withAsync (dispatch 3 connection first) $ \call -> do
+      i <- requestId <$> nextRequest tx
+      respond rx i Null
+      wait call >>= (@?= Responded Null)
+    atomically (methodAvailability connection) >>= (@?= Map.singleton "thread/list" Confirmed)
+  withTestConnection wire (const (pure ())) $ \connection _ ->
+    atomically (methodAvailability connection) >>= (@?= Map.empty)

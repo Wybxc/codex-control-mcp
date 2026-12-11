@@ -3,8 +3,8 @@ module Schema
   , Registry, registryTools, lookupTool, sameToolInterface
   , Compilation, compileCatalog, executableRegistry, catalogReport, catalogDiagnostics
   , Selection (..), controlSelection
-  , ParamCodec, inputSchema, decodeArguments
-  , AdmittedRequest, CallError (..), admit, requestParts
+  , ParamCodec, inputSchema, decodeArguments, directObjectCodec
+  , AdmittedRequest, CallError (..), admit, admitObject, requestParts
   ) where
 
 import Control.Monad (forM, forM_, unless, when)
@@ -51,6 +51,10 @@ codecSchema (OptionalParams schema) = wrappedObject False schema
 inputSchema :: ParamCodec -> Object
 inputSchema = objectValue . codecSchema
 
+directObjectCodec :: ParamCodec -> Bool
+directObjectCodec (DirectObject _) = True
+directObjectCodec _ = False
+
 decodeArguments :: ParamCodec -> Object -> Validation (Maybe Value)
 decodeArguments codec arguments = case validateObject (codecSchema codec) arguments of
   Invalid reason | wrapped codec && KM.keys arguments /= ["params"] ->
@@ -76,6 +80,14 @@ admit (ExecutableTool _ method _ codec) arguments = case decodeArguments codec a
   Valid params -> Right (AdmittedRequest method params)
   Invalid reason -> Left (InvalidArguments reason)
   ResourceExhausted -> Left ValidationExhausted
+
+-- Internal controls still pass the same compiled upstream and policy checks.
+admitObject :: ExecutableTool -> Object -> Either CallError AdmittedRequest
+admitObject tool fields = admit tool $ case toolCodec tool of
+  RequiredParams _ -> wrapped
+  OptionalParams _ -> wrapped
+  _ -> fields
+  where wrapped = KM.singleton "params" (Object fields)
 
 requestParts :: AdmittedRequest -> (Text, Maybe Value)
 requestParts (AdmittedRequest method params) = (methodText method, params)
@@ -144,7 +156,7 @@ catalogReport (Compilation _ entries) = map entry (sortOn entryName entries)
 
 catalogDiagnostics :: Compilation -> [Text]
 catalogDiagnostics (Compilation (Registry tools) entries) =
-  [ count available <> " controls available, " <> count (Map.size disabled) <> " incompatible, "
+  [ count available <> " controls exposed, " <> count (Map.size disabled) <> " incompatible, "
       <> count missing <> " missing"
   ]
   ++ ["connected, but no compatible control tools are available" | available == 0]

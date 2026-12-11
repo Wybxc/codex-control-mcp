@@ -1,6 +1,6 @@
 module Documentation (instructions, helpTool, helpName, help) where
 
-import Bridge (BridgeSnapshot (..))
+import Bridge (BridgeSnapshot (..), MethodAvailability (..))
 import Config (version)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
@@ -12,6 +12,7 @@ import qualified Data.Text as T
 import qualified MCP.Server as MCP
 import Schema (Selection (..), controlSelection, executableRegistry, registryTools)
 import ToolPolicy
+import qualified TurnControl as Turn
 
 helpName, helpDescription :: Text
 helpName = "codex_help"
@@ -30,9 +31,9 @@ instructions :: Text
 instructions = T.unlines
   [ "This bridge shares Codex threads, turns, and Goals with official Codex clients through the native App Server."
   , "Read the [App Server protocol](" <> appServerMarkdown <> ") for native semantics. Use the published MCP input schemas for accepted arguments. Codex retains its configured execution settings."
-  , "Find a thread with codex_thread_list or create one with codex_thread_start. Resume a stored thread if needed, then submit work with codex_turn_start. Creating or resuming a thread does not submit a task."
-  , "A successful turn start acknowledges submission. Read thread and turn state to monitor progress. Send follow-up input to an active turn with codex_turn_steer. Use codex_turn_interrupt to request interruption and check the final state. Interruption does not undo effects. A persistent Goal is separate from an individual turn."
-  , "Native events are not forwarded. Handle approvals and interactive input in an official Codex client. Retry requests reported as not sent only when appropriate. If the outcome is unknown, inspect the thread before retrying."
+  , "Submit a task with codex_turn_start. Set waitMs up to 15000 to get a short task's answer in the same call. Supply a threadId or omit it when the input schema permits automatic creation of a normal thread."
+  , "Save threadId and turnId. Use codex_turn_wait for completion, the final message, and any visible human-attention request. Waiting does not interrupt a turn. Use codex_turn_steer to send additional input or codex_turn_interrupt to request interruption."
+  , "Ephemeral answers require the bridge connection that observed them. Open the thread in an official Codex client for approvals and interactive input. If submission is indeterminate, inspect the thread before retrying."
   , "Use codex_help for connection status, version references, or guidance on several controls in one call."
   ]
 
@@ -49,10 +50,10 @@ help experimental snapshot args = do
     exactName (String name) = Right name
     exactName _ = Left "Each item in tools must be a string."
 
-    (state, actualVersion, catalog, online) = case snapshot of
-      StartingSnapshot -> ("Starting", Nothing, Nothing, False)
-      OfflineSnapshot cached -> ("Offline", fst <$> cached, snd <$> cached, False)
-      OnlineSnapshot actual compilation -> ("Online", Just actual, Just compilation, True)
+    (state, actualVersion, catalog, online, runtime) = case snapshot of
+      StartingSnapshot -> ("Starting", Nothing, Nothing, False, Map.empty)
+      OfflineSnapshot cached -> ("Offline", fst <$> cached, snd <$> cached, False, Map.empty)
+      OnlineSnapshot actual compilation observed -> ("Online", Just actual, Just compilation, True, observed)
     count = maybe 0 (length . registryTools . executableRegistry) catalog
     active = if online then count else 0
     summary = T.intercalate "\n"
@@ -64,12 +65,14 @@ help experimental snapshot args = do
       ]
     showCount = T.pack . show
     usage = "Use the published input schemas for accepted arguments. Codex retains its execution settings. "
-      <> "The bridge does not forward native events. Handle approvals and interactive input in an official Codex client. "
+      <> "Use codex_turn_start with waitMs for short tasks and codex_turn_wait to check a turn again. Handle approvals and interactive input in an official Codex client. "
       <> "Pass tools, for example [\"thread/start\", \"codex_turn_start\"], for focused help."
 
     add result@(sections, anchors, seen) (index, name)
       | name == helpName = if Set.member helpName seen then result else
           (section helpName "Available locally" helpDescription : sections, anchors, Set.insert helpName seen)
+      | name == Turn.waitName = if Set.member name seen then result else
+          (section name "Available locally" Turn.waitDescription : sections, anchors, Set.insert name seen)
       | Just (method, control) <- find (matches name . fst) (Map.toList controlMethods) =
           let mcpName = toolNameFor method
               anchor = controlAnchor control
@@ -84,11 +87,16 @@ help experimental snapshot args = do
     section title status guide = "**" <> title <> "**\n\n" <> status <> ". " <> guide
     availability method = case controlSelection method <$> catalog of
       Just (Executable _)
-        | online -> "Available"
-        | otherwise -> "Offline (available in the last verified catalog)"
-      Just (Unsupported reason) -> basis <> "incompatible with the Codex schema. " <> T.unwords (T.words (T.pack reason))
+        | online -> "Declared and exposed. " <> case Map.lookup (methodText method) runtime of
+            Just Confirmed -> "Available (confirmed by a successful native response)"
+            Just (MethodUnsupported reason) -> "Unsupported in the latest definitive native response (-32601): "
+              <> T.take 200 (T.unwords (T.words reason))
+            Nothing -> "Backend availability unknown"
+        | otherwise -> "Offline (exposed in the last verified catalog; backend availability unknown)"
+      Just (Unsupported reason) -> basis <> "declared but unexposed due to schema incompatibility. "
+        <> T.unwords (T.words (T.pack reason))
       Just Missing -> basis <> "absent from the Codex schema"
-      _ -> state <> " (availability unverified)"
+      _ -> state <> " (schema and backend availability unknown)"
     basis = if online then "Unavailable, " else "Offline, previously "
 
     references anchors = T.unlines $
