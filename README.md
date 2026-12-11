@@ -1,31 +1,23 @@
 # Codex Control MCP
 
-Control an existing Codex session from any MCP client. Start tasks, inspect and resume threads, manage goals, and steer or interrupt running turns.
-
-The bridge connects to the Codex Managed Daemon, so MCP clients and official Codex clients can work on the same threads. You can start a task through MCP and continue it in the Codex CLI or ChatGPT, including handling approvals and input requests there.
+Delegate tasks to Codex from an MCP client, retrieve results, and continue existing Codex conversations. The MCP bridge and official Codex clients share the same conversations.
 
 ## Getting started
 
 ### 1. Install
 
-You need macOS or Linux and a Codex CLI with Managed Daemon support (tested with Codex 0.177.1).
-
-**Homebrew**
+Requires macOS or Linux and a signed-in Codex CLI with Managed Daemon support (tested with Codex 0.177.1).
 
 ```sh
 brew install wybxc/tap/codex-mcp
 ```
 
-To upgrade:
+To upgrade, run `brew update && brew upgrade codex-mcp`.
 
-```sh
-brew update
-brew upgrade codex-mcp
-```
+<details>
+<summary>Install from source</summary>
 
-**From source**
-
-Requires GHC 9.6 or later, Cabal, and Git. Cabal fetches the pinned MCP SDK source and applies a compatibility fix for the legacy `initialize` response.
+Requires GHC 9.6 or later, Cabal, and Git.
 
 ```sh
 git clone https://github.com/Wybxc/codex-control-mcp.git
@@ -33,37 +25,47 @@ cd codex-control-mcp
 cabal install exe:codex-mcp
 ```
 
-Make sure both `codex` and `codex-mcp` are on your PATH. The Homebrew formula installs the bridge, not the Codex CLI.
+</details>
+
+Make sure both `codex` and `codex-mcp` are on your PATH.
 
 ### 2. Start Codex
 
-Run these commands on the machine where Codex will execute tasks. Sign in with `codex login` first if necessary.
+On the machine where Codex will run, sign in with `codex login` if necessary.
 
-For local use, start the managed daemon:
+**Choose one of the following two options. You do not need both.**
+
+#### Option A: Managed Daemon
+
+If you only need MCP access or local Codex sessions, start the daemon:
 
 ```sh
 codex app-server daemon start
 ```
 
-To open an interactive Codex session on that same daemon:
+To open an interactive Codex session on the same daemon (optional):
 
 ```sh
 cd /path/to/project
 codex --remote unix://
 ```
 
-Alternatively, for a headless or remote machine, enable Codex Remote Control:
+#### Option B: Codex Remote Control
+
+If you also want to access Codex directly from a compatible ChatGPT client, start Remote Control and pair the machine:
 
 ```sh
 codex remote-control start
 codex remote-control pair
 ```
 
-Use the pairing code in a compatible ChatGPT client to connect to the machine. See the official [remote connections guide](https://developers.openai.com/codex/remote-connections) and [CLI commands](https://learn.chatgpt.com/docs/developer-commands).
+Follow the [official remote connections guide](https://developers.openai.com/codex/remote-connections) to finish pairing. Do not use `--no-daemon`.
 
-Remote Control is optional. It lets you access Codex itself from ChatGPT; it does not expose the MCP server. The bridge must run on the daemon host, under an account that can access its socket. Do not use `codex remote-control --no-daemon` for the managed-daemon setup.
+Remote Control starts or uses the managed daemon, but does not itself provide MCP access.
 
-Check that the bridge can connect:
+#### Check the connection
+
+After either option, run:
 
 ```sh
 codex-mcp status
@@ -71,7 +73,7 @@ codex-mcp status
 
 ### 3. Connect an MCP client
 
-For a local MCP client that supports stdio, add a server entry like this:
+For a local client supporting stdio, add this server configuration:
 
 ```json
 {
@@ -84,28 +86,35 @@ For a local MCP client that supports stdio, add a server entry like this:
 }
 ```
 
-The client launches the bridge automatically. Use absolute executable paths if the client does not inherit your shell's PATH.
+The client starts the bridge automatically. Use absolute executable paths if needed.
 
-For clients running on another machine or in the cloud, see [Remote MCP access](#remote-mcp-access).
+For ChatGPT or other remote clients, follow [Remote MCP access](#remote-mcp-access) instead. The bridge must run on the Codex host.
+
+### 4. Try it
+
+Ask your MCP client:
+
+> Start a new Codex conversation, calculate 37 × 19 without using tools, and tell me the result.
+
+You can also ask it to find existing Codex conversations, check a running task, or continue work in a particular project.
 
 ## Using Codex through MCP
 
+The client discovers the available tools automatically. The main controls are:
+
 | Tool | Purpose |
 | --- | --- |
-| `codex_thread_list` | Find existing threads and their IDs |
-| `codex_thread_read` | Inspect a thread |
-| `codex_thread_start` / `codex_thread_resume` | Create or resume a thread |
 | `codex_turn_start` | Submit a task and optionally wait for its answer |
 | `codex_turn_wait` | Wait for a result or a request for human attention |
-| `codex_thread_turns_list` | Page stored turn history |
-| `codex_turn_steer` | Redirect a running turn |
-| `codex_turn_interrupt` | Request interruption of a running turn |
-| `codex_thread_goal_get` | Inspect a thread's goal |
-| `codex_help` | Check the connection, Codex version, and availability of specific controls |
+| `codex_thread_list` / `codex_thread_read` | Find and inspect conversations |
+| `codex_thread_start` / `codex_thread_resume` | Create or resume a conversation |
+| `codex_turn_steer` / `codex_turn_interrupt` | Send additional instructions or interrupt a task |
+| `codex_thread_turns_list` | Read stored conversation history |
+| `codex_help` | Check the connection and available controls |
 
-Other available tools cover thread history, goal management, renaming and archiving. The tool catalog is generated from the running Codex version. Add `--experimental` to the server command to include supported experimental methods and fields.
+Goal management, renaming and archiving are also supported when available in the connected Codex version.
 
-For a short task, call `codex_turn_start` with `waitMs` to submit and wait in one round trip. Supply an existing `threadId` or omit it when the published schema permits creating a normal thread with Codex defaults:
+For a short task, the client can call `codex_turn_start` with a wait budget:
 
 ```json
 {
@@ -114,23 +123,21 @@ For a short task, call `codex_turn_start` with `waitMs` to submit and wait in on
 }
 ```
 
-Save the returned `threadId` and `turnId`. Call `codex_turn_wait` with those IDs and an optional `timeoutMs` to continue waiting. The observation budget is at most 15 seconds per call, and waiting can time out or be cancelled while Codex continues working. Omit `waitMs` to return after submission. A wait reports `status`, `terminal`, `waitOutcome`, and any Codex `error`. A completed answer is returned in `finalMessage` when available. A legacy unphased answer carries its own source label. Very large answers carry `finalMessageTruncated` when the text reaches the bridge's cache limit.
+When supported by the tool's input schema, omitting `threadId` creates a new conversation automatically. Otherwise, supply an existing thread ID. Save the returned `threadId` and `turnId` and use `codex_turn_wait` to continue waiting. Each observation window is capped at 15 seconds; a timeout does not stop the task.
 
-If the bridge can see an approval or input request, the wait returns `needsAttention` with the visible request or thread status. Respond in an official Codex client. Visibility depends on the native connection and the backend's request routing. Use a persistent thread Goal to track work across turns.
-
-After a connection loss the bridge can look for recent stored turns using native history. An ephemeral turn depends on the original bridge connection and its bounded observation cache. A wait reports `observationLost` if it cannot re-establish an observation or recover the result. If `thread/items/list` is unsupported for a thread, use `codex_turn_wait` for the answer or `codex_thread_turns_list` for stored turns.
-
-Each control links to the [official App Server reference](https://learn.chatgpt.com/docs/app-server). Follow the MCP input schema for the arguments this bridge accepts. Call `codex_help` with `{}` to check the connection or with `{"tools":["thread/start","codex_turn_start","turn/steer"]}` to look up several controls by exact MCP or native RPC name. Help distinguishes schema exposure from runtime responses on the current connection. An exposed tool has unknown backend availability until an actual call confirms support or returns a definitive unsupported-method response. Help labels a disconnected catalog as historical. Where the version format is recognized, help also shows a candidate release-specific reference alongside the [official Markdown](https://learn.chatgpt.com/docs/app-server.md).
-
-To work in a new project directory, open that directory in an official Codex client and create a thread there, then find it through MCP. Project trust and permission settings remain under the official client's control.
+For approvals or interactive input, open the conversation in an official Codex client. To work in a particular project directory, open that project in Codex and let the MCP client find its conversation.
 
 ## Remote MCP access
 
-Remote MCP access and Codex Remote Control are independent. You can enable both to let an MCP client delegate work and use ChatGPT to inspect or take over the same tasks.
+Choose one of the following connection methods when your MCP client runs outside the Codex host. Codex Remote Control is independent of these methods.
 
 ### OpenAI Secure MCP Tunnel
 
-Follow the [Secure MCP Tunnel setup guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) to create a private tunnel for your organization and workspace. Run the official tunnel client on the Codex host:
+Recommended for connecting ChatGPT to your local Codex without exposing a public HTTP endpoint.
+
+Follow the [Secure MCP Tunnel guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) to install the tunnel client, create a private tunnel associated with your ChatGPT workspace, and obtain a runtime API key with Tunnels Read and Use permissions.
+
+Run the tunnel client on the Codex host:
 
 ```sh
 tunnel-client run \
@@ -139,22 +146,22 @@ tunnel-client run \
   --mcp.command='/usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/codex /absolute/path/codex-mcp serve stdio --codex /absolute/path/codex'
 ```
 
-Replace the paths and HOME with your actual values. Include CODEX_HOME in the clean environment if you use a non-default Codex home. Keep the key in an owner-only file outside task workspaces and run only one tunnel client per stdio binding.
+Replace the paths and HOME with your actual values. Include CODEX_HOME if you use a non-default Codex home. Store the API key in a private file outside task workspaces.
 
-Add the tunnel-backed MCP server in ChatGPT and verify that it can read an existing thread. The tunnel can apply a per-call deadline, so use short wait windows and save the returned IDs for subsequent calls. Keep the same stdio bridge process available for the lifetime of ephemeral turns.
+In ChatGPT, add a custom MCP server using the Tunnel connection method and select your tunnel. Verify the connection by asking ChatGPT to list your Codex conversations.
 
 ### Cloudflare Tunnel and Access
 
-Run the bridge over Streamable HTTP using a private Unix socket:
+For an authenticated remote HTTP endpoint, run the bridge on a private Unix socket:
 
 ```sh
 mkdir -m 700 "$HOME/.codex-mcp"
 codex-mcp serve http --socket "$HOME/.codex-mcp/mcp.sock"
 ```
 
-Configure `cloudflared` to forward requests to that socket. For an OAuth-capable MCP client, configure [Cloudflare Access Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/) and require Access JWT verification at the tunnel.
+Configure [Cloudflare Access Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/) and require Access JWT verification at the tunnel.
 
-Example ingress (replace the absolute socket path and Access settings):
+Example `cloudflared` ingress configuration:
 
 ```yaml
 ingress:
@@ -170,11 +177,11 @@ ingress:
   - service: http_status:404
 ```
 
-Connect your authorized MCP client to `https://mcp.example.com/mcp`. Verify that unauthenticated requests are rejected and authorized requests work before using real tasks.
+Replace the hostname, absolute socket path and Access settings. Connect the authorized MCP client to `https://mcp.example.com/mcp` and verify unauthorized requests are rejected.
 
 ### Other authenticated gateways
 
-For a gateway that needs a TCP backend, use loopback HTTP with a bearer token:
+For gateways requiring a TCP backend, use loopback HTTP with a bearer token:
 
 ```sh
 mkdir -m 700 "$HOME/.codex-mcp"
@@ -182,27 +189,27 @@ mkdir -m 700 "$HOME/.codex-mcp"
 codex-mcp serve http --port 8765 --token-file "$HOME/.codex-mcp/bridge.token"
 ```
 
-The endpoint is `http://127.0.0.1:8765/mcp`. The gateway must authenticate and authorize callers before attaching the backend bearer token. Preserve streaming responses and the upstream loopback Host header. Use `--host ::1` for IPv6 or `--allow-origin ORIGIN` for an explicitly trusted browser origin.
+The endpoint is `http://127.0.0.1:8765/mcp`. The gateway must authenticate callers before attaching the backend bearer token and preserve streaming responses and the upstream loopback Host header.
 
 ## Security
 
-Only grant MCP access to clients you trust to direct Codex tasks. The bridge limits access to supported task controls; direct shell and filesystem RPCs, permission changes, approval responses, and account administration are not exposed. Codex still executes tasks according to its own sandbox, permission and approval policies.
+Grant MCP access only to clients you trust to direct Codex tasks. Codex retains its own sandbox and approval policies; the bridge does not grant additional execution permissions or approve requests on your behalf.
 
-Remote authentication and authorization are the responsibility of the tunnel or gateway. Do not expose an unauthenticated endpoint. Keep credentials, daemon state and sockets outside task workspaces. Protect the daemon socket independently of the MCP endpoint: unrestricted code running as the same OS user can bypass owner-only file permissions as a security boundary. Use OS isolation or a separate service identity where stronger isolation is required.
+Never expose an unauthenticated MCP endpoint. Protect credentials and daemon sockets, and use OS-level isolation if tasks must not have access to the host user's resources.
 
 ## Troubleshooting
 
 | Problem | What to do |
 | --- | --- |
-| Cannot connect to Codex | Start the managed daemon and run `codex-mcp status`. Check stderr and PATH. |
-| Custom Codex installation | Use `--codex PATH` for discovery, `--managed-codex PATH` for a matching schema generator, or `--codex-socket PATH` for an existing daemon socket. |
-| A tool is missing | Query its name with `codex_help` or run `codex-mcp schema list` (with `--experimental` if enabled on the server). |
-| A task is waiting | Open the thread in an official client to handle approvals or input requests. |
-| A call times out or disconnects | Inspect the thread before retrying if the outcome is unknown. Set the deadline with `--rpc-timeout SECONDS`. |
+| Cannot connect | Check that the daemon is running and run `codex-mcp status`. |
+| Codex is installed in a custom location | Use `--codex PATH`; see `codex-mcp --help` for other connection options. |
+| A tool is missing or unsupported | Ask the client to call `codex_help` with the tool name. |
+| A task needs approval or input | Open its conversation in an official Codex client. |
+| Waiting timed out | Continue with `codex_turn_wait`; the task may still be running. |
+| Submission outcome is unknown | Inspect the conversation before submitting again. |
+| The bridge disconnected | Inspect stored conversation history. Temporary (ephemeral) conversations depend on the original bridge connection for result retrieval. |
 
-The bridge checks compatibility with the running daemon and refreshes its tool catalog when the schema generator changes. A request with an unknown outcome is not automatically replayed.
-
-Run `codex-mcp --help` or `codex-mcp serve http --help` for the full command-line options.
+Use `codex-mcp --help` or `codex-mcp serve http --help` for command options. Add `--experimental` to the server command to expose supported experimental controls.
 
 ## Development
 
@@ -212,18 +219,8 @@ cabal test all
 cabal run codex-mcp -- schema list
 ```
 
-To inspect an exported schema bundle without a running daemon:
-
-```sh
-cabal run codex-mcp -- schema list --schema-dir ./schemas
-```
-
-The bridge is written in Haskell. It generates the MCP tool catalog from Codex's RPC schema, checks requests against that schema and its built-in control policy, and forwards admitted requests to the managed daemon.
-
-Tests cover schema handling, request admission, catalog diagnostics, RPC concurrency, and turn observation across response races and connection changes. See the [compatibility fixtures](test/fixtures/codex-0.175.0/README.md) for the tested upstream schema version.
-
-When contributing support for a new Codex control, consider its upstream semantics and permission implications as well as its schema compatibility.
+See the [Codex App Server protocol](https://learn.chatgpt.com/docs/app-server.md) when contributing controls.
 
 ## License
 
-[Apache License 2.0](LICENSE). Upstream Codex schema fixtures retain their original [license and attribution](test/fixtures/codex-0.175.0/README.md).
+[Apache License 2.0](LICENSE). Upstream schema fixtures retain their original [license and attribution](test/fixtures/codex-0.175.0/README.md).
