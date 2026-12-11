@@ -205,3 +205,7 @@ The bridge is written in Haskell. It generates the MCP tool catalog from Codex's
 Tests cover schema handling, request admission, catalog diagnostics and RPC concurrency. See the [compatibility fixtures](test/fixtures/codex-0.175.0/README.md) for the tested upstream schema version.
 
 When contributing support for a new Codex control, consider its upstream semantics and permission implications as well as its schema compatibility.
+
+## License
+
+[Apache License 2.0](LICENSE). Upstream Codex schema fixtures retain their original [license and attribution](test/fixtures/codex-0.175.0/README.md).
