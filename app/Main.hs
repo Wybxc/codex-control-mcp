@@ -10,7 +10,8 @@ import Config
 import Daemon
 import qualified Mcp
 import Options.Applicative
-import Schema
+import Schema (catalogReport)
+import SchemaDocument (loadDocuments)
 import System.Exit (die)
 import ToolPolicy
 
@@ -30,21 +31,15 @@ run :: Command -> IO ()
 run (Status settings) =
   Bridge.inspect settings (BL.putStrLn . encode . daemonJson)
 run (ListSchema source policy) = case source of
-  LocalBundle directory -> loadRegistry directory >>= printCatalog policy
+  LocalBundle directory -> do
+    documents <- loadDocuments directory
+    entries <- either (ioError . userError) pure (catalogReport policy documents)
+    BL.putStrLn (encode entries)
   LiveDaemon settings -> Bridge.inspect settings $ \daemon ->
-    generateRegistry settings daemon >>= printCatalog policy
+    withSchemaDocuments settings daemon (catalogReport policy) >>= BL.putStrLn . encode
 run (Serve (ServeConfig settings policy transport duration)) = case transport of
   Stdio -> Mcp.serveStdio settings policy duration
   Http http -> Mcp.serveHttp settings policy duration http
-
-printCatalog :: Policy -> SomeProtocol -> IO ()
-printCatalog policy protocol = withRegistry protocol $ \registry -> do
-  let entry tool = object
-        [ "name" .= toolName tool, "method" .= toolMethod tool
-        , "description" .= toolDescription tool
-        , "exposed" .= authorizedMethod policy (toolMethod tool)
-        ]
-  BL.putStrLn (encode (map entry (registryTools registry)))
 
 commands :: Parser Command
 commands = hsubparser

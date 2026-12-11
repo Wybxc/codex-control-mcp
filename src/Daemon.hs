@@ -1,6 +1,6 @@
 module Daemon
   ( Discovery (..), Daemon, VerifiedDaemon, Binary, discover, socketPath
-  , verifyDaemon, daemonIdentity, daemonVersion, daemonJson, generateRegistry
+  , verifyDaemon, daemonIdentity, daemonVersion, daemonJson, withSchemaDocuments
   ) where
 
 import Control.Monad (unless, when)
@@ -11,7 +11,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Text (Text)
 import Data.Text.Encoding (encodeUtf8)
 import qualified Data.Text as T
-import Schema (SomeProtocol, loadRegistry)
+import SchemaDocument (Documents, loadDocuments)
 import System.Directory (canonicalizePath, findExecutable)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
@@ -87,13 +87,14 @@ verifyDaemon daemon result = do
   verifyBinary daemon
   pure (VerifiedDaemon daemon running)
 
-generateRegistry :: Discovery -> VerifiedDaemon -> IO SomeProtocol
-generateRegistry settings (VerifiedDaemon daemon _) = withSystemTempDirectory "codex-mcp-schema" $ \directory -> do
+withSchemaDocuments :: Discovery -> VerifiedDaemon -> (Documents -> Either String a) -> IO a
+withSchemaDocuments settings (VerifiedDaemon daemon _) elaborate = withSystemTempDirectory "codex-mcp-schema" $ \directory -> do
   _ <- runCli 60 (binaryPath (binary daemon)) $
     ["app-server", "generate-json-schema", "--out", directory] ++ ["--experimental" | experimental settings]
-  registry <- loadRegistry directory
+  documents <- loadDocuments directory
+  result <- either (ioError . userError) pure (elaborate documents)
   verifyBinary daemon
-  pure registry
+  pure result
 
 serverVersion :: Daemon -> Value -> Parser Text
 serverVersion daemon = withObject "Codex initialize result" $ \o -> do

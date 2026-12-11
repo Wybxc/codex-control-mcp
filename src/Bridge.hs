@@ -1,7 +1,5 @@
-{-# LANGUAGE NoPolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
 module Bridge
-  ( Bridge, BridgeError (..), withBridge, listTools, callTool, inspect
+  ( Bridge, BridgeError (..), Outcome (..), FailureReason (..), withBridge, listTools, callTool, inspect
   ) where
 
 import Config (Duration)
@@ -23,11 +21,10 @@ import Schema
 import ToolPolicy
 import Transport
 
-data Bridge = Bridge Policy (TVar BridgeState)
+newtype Bridge = Bridge (TVar BridgeState)
 data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
-data Catalog = Catalog Binary SomeProtocol
-data LiveConnection = forall protocol connection. LiveConnection
-  (Registry protocol) (Session protocol connection) Catalog
+data Catalog = Catalog Binary Registry
+data LiveConnection = LiveConnection Connection Catalog
 
 data BridgeError = Unavailable | AuthorizationFailed CallError
   deriving (Show, Eq)
@@ -37,20 +34,20 @@ withBridge settings policy publishChanged run = do
   state <- newTVarIO Starting
   withAsync (supervise state Nothing defaultRetryStatus) $ \supervisor -> do
     link supervisor
-    run (Bridge policy state)
+    run (Bridge state)
   where
     supervise state previousError retryStatus = do
       previous <- cachedCatalog <$> readTVarIO state
       published <- newIORef False
-      attempt <- tryJust synchronous $ withValidatedConnection settings previous $ \live@(LiveConnection _ session catalog) actual ->
+      attempt <- tryJust synchronous $ withValidatedConnection settings policy previous $ \live@(LiveConnection connection catalog) actual ->
         mask_ $ do
           atomically $ do
-            open <- sessionOpen session
+            open <- connectionOpen connection
             unless open (throwSTM (userError "Codex disconnected before catalog publication"))
             writeTVar state (Online live)
           writeIORef published True
           (do
-              when (maybe True ((/= protocolOf catalog) . protocolOf) previous) publishChanged
+              when (maybe True ((/= registryOf catalog) . registryOf) previous) publishChanged
               hPutStrLn stderr ("codex-mcp: connected to " <> T.unpack actual)
               atomically retry
             ) `finally` atomically (writeTVar state (Offline (Just catalog)))
@@ -82,50 +79,55 @@ withBridge settings policy publishChanged run = do
 cachedCatalog :: BridgeState -> Maybe Catalog
 cachedCatalog Starting = Nothing
 cachedCatalog (Offline cache) = cache
-cachedCatalog (Online (LiveConnection _ _ catalog)) = Just catalog
+cachedCatalog (Online (LiveConnection _ catalog)) = Just catalog
 
-protocolOf :: Catalog -> SomeProtocol
-protocolOf (Catalog _ protocol) = protocol
+registryOf :: Catalog -> Registry
+registryOf (Catalog _ registry) = registry
 
-withValidatedConnection :: Discovery -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
-withValidatedConnection settings cache use = do
+withValidatedConnection :: Discovery -> Policy -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
+withValidatedConnection settings policy cache use = do
   daemon <- discover settings
   connect settings daemon $ \connection verified -> do
     let identity = daemonIdentity verified
     catalog <- case cache of
       Just previous@(Catalog cached _) | cached == identity -> pure previous
-      _ -> Catalog identity <$> generateRegistry settings verified
-    withRegistry (protocolOf catalog) $ \registry ->
-      use (LiveConnection registry (bindSession registry connection) catalog) (daemonVersion verified)
+      _ -> Catalog identity <$> withSchemaDocuments settings verified (compileRegistry policy)
+    use (LiveConnection connection catalog) (daemonVersion verified)
 
-listTools :: Bridge -> (forall protocol. Tool protocol -> a) -> IO [a]
-listTools (Bridge policy state) describe = atomically $ do
+awaitReady :: TVar BridgeState -> STM BridgeState
+awaitReady state = do
   current <- readTVar state
   case current of
     Starting -> retry
-    _ -> pure $ case cachedCatalog current of
-      Nothing -> []
-      Just catalog -> withRegistry (protocolOf catalog) $
-        map describe . filter (authorizedMethod policy . toolMethod) . registryTools
+    _ -> pure current
+
+listTools :: Bridge -> IO [ExecutableTool]
+listTools (Bridge state) =
+  atomically (maybe [] (registryTools . registryOf) . cachedCatalog <$> awaitReady state)
 
 callTool :: Duration -> Bridge -> Text -> Object -> IO (Either BridgeError (Outcome Value))
-callTool duration (Bridge policy state) name arguments = do
-  current <- atomically $ readTVar state >>= \s -> case s of
-    Starting -> retry
-    _ -> pure s
+callTool duration (Bridge state) name arguments = do
+  current <- atomically (awaitReady state)
   case current of
-    Online (LiveConnection registry session _) ->
-      case authorize policy registry name arguments of
-        Left reason -> pure (Left (AuthorizationFailed reason))
-        Right request -> Right <$> dispatch duration session request
+    Online live -> invoke duration live name arguments
     _ -> pure (Left Unavailable)
+
+-- The only production path for ordinary requests uses the catalog paired
+-- with this connection after its daemon handshake.
+invoke :: Duration -> LiveConnection -> Text -> Object -> IO (Either BridgeError (Outcome Value))
+invoke duration (LiveConnection connection catalog) name arguments =
+  case lookupTool name (registryOf catalog) of
+    Nothing -> pure (Left (AuthorizationFailed (UnknownTool name)))
+    Just tool -> case authorize tool arguments of
+      Left reason -> pure (Left (AuthorizationFailed reason))
+      Right request -> Right <$> dispatch duration connection request
 
 inspect :: Discovery -> (VerifiedDaemon -> IO ()) -> IO ()
 inspect settings run = do
   daemon <- discover settings
   connect settings daemon (const run)
 
-connect :: Discovery -> Daemon -> (forall connection. Connection connection -> VerifiedDaemon -> IO ()) -> IO ()
+connect :: Discovery -> Daemon -> (Connection -> VerifiedDaemon -> IO ()) -> IO ()
 connect settings daemon run = withUnixWebSocket (socketPath daemon) $ \ws -> do
   let wire = RpcWire (WS.receiveData ws) (WS.sendTextData ws)
   withConnection wire report $ \connection -> do

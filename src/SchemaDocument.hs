@@ -1,12 +1,11 @@
 {-# LANGUAGE DeriveFoldable #-}
 {-# LANGUAGE DeriveFunctor #-}
 {-# LANGUAGE DeriveTraversable #-}
-{-# LANGUAGE RoleAnnotations #-}
 module SchemaDocument
   ( Documents, loadDocuments, lookupTarget, resolve, onlyFields, closeSchema
-  , ClosedSchema, ObjectSchema, LocalSchema, Kind (..), Validation (..)
-  , schemaValue, objectValue, schemaDescription, possibleKinds, acceptsIntegerIds
-  , objectOnly, emptyObject, wrappedObject, intersectPolicy
+  , ClosedSchema, ObjectSchema, LocalSchema, Validation (..)
+  , schemaValue, objectValue, schemaDescription, acceptsIntegerIds
+  , asExplicitObject, emptyObject, wrappedObject, intersectPolicy, restrictObject
   , anyValue, literal, arrayOf, closedObject, validateSchema, validateObject
   ) where
 
@@ -19,14 +18,12 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Data.Foldable (toList)
 import qualified Data.IntMap.Strict as IntMap
-import qualified Data.IntSet as IntSet
 import Data.List (stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes)
 import Data.Scientific (Scientific, isInteger)
-import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -83,7 +80,7 @@ checkScope o =
 resolve :: Documents -> FilePath -> Value -> Either String (FilePath, Value)
 resolve docs = dereference docs Set.empty
 
-dereference :: Documents -> Set Target -> FilePath -> Value -> Either String (FilePath, Value)
+dereference :: Documents -> Set.Set Target -> FilePath -> Value -> Either String (FilePath, Value)
 dereference docs seen file value@(Object o)
   | Just rawRef <- KM.lookup "$ref" o = do
       parseEither checkDialect value
@@ -175,27 +172,17 @@ data Rule ref
   deriving (Eq, Show, Functor, Foldable, Traversable)
 
 data Sized = StringSize | ArraySize | ObjectSize deriving (Eq, Show)
-data Kind = ObjectKind | ArrayKind | StringKind | NumberKind | BooleanKind | NullKind
+data Primitive = ObjectType | ArrayType | StringType | NumberType | BooleanType | NullType | IntegerType
   deriving (Eq, Ord, Show, Enum, Bounded)
-data Primitive = Primitive Kind | IntegerType deriving (Eq, Ord, Show)
 
 type LocalSchema = Schema Void
 
-type role Ref nominal
-newtype Ref scope = Ref Int deriving (Eq, Show)
+newtype Ref = Ref Int deriving (Eq, Show)
 
-data ClosedSchema = forall scope. ClosedSchema (V.Vector (Schema (Ref scope))) (Schema (Ref scope))
-data ObjectSchema = forall scope. ObjectSchema
-  (V.Vector (Schema (Ref scope))) Annotations [Rule (Ref scope)]
-
-instance Eq ClosedSchema where
-  ClosedSchema left a == ClosedSchema right b =
-    fmap index a == fmap index b && fmap (fmap index) left == fmap (fmap index) right
-    where
-      index (Ref i) = i
-
-instance Eq ObjectSchema where
-  a == b = asClosed a == asClosed b
+-- Constructors and references stay private. Only closure creates Ref values,
+-- and the builders below preserve the vector those references address.
+data ClosedSchema = ClosedSchema (V.Vector (Schema Ref)) (Schema Ref) deriving (Eq)
+data ObjectSchema = ObjectSchema (V.Vector (Schema Ref)) Annotations [Rule Ref] deriving (Eq)
 
 instance Show ClosedSchema where show = show . schemaValue
 instance Show ObjectSchema where show = show . objectValue
@@ -266,9 +253,8 @@ parseSchema file value = flip (withObject "Draft 7 schema") value $ \o -> do
       types <- nonemptyList (parseJSON >=> primitive) many
       _ <- unique (toList types)
       pure types
-    primitive "integer" = pure IntegerType
-    primitive name = maybe (fail "Unknown JSON type") (pure . Primitive)
-      (lookup name [(kindName kind, kind) | kind <- Set.toList allKinds])
+    primitive name = maybe (fail "Unknown JSON type") pure
+      (lookup name [(primitiveName kind, kind) | kind <- [minBound .. maxBound]])
 
 annotationNames :: [Key]
 annotationNames = ["$comment","title","description","default","examples","format","readOnly","writeOnly"]
@@ -304,13 +290,14 @@ sizeKeywords =
   , ("minProperties",ObjectSize,LT),("maxProperties",ObjectSize,GT)
   ]
 
-kindName :: Kind -> Text
-kindName ObjectKind = "object"
-kindName ArrayKind = "array"
-kindName StringKind = "string"
-kindName NumberKind = "number"
-kindName BooleanKind = "boolean"
-kindName NullKind = "null"
+primitiveName :: Primitive -> Text
+primitiveName ObjectType = "object"
+primitiveName ArrayType = "array"
+primitiveName StringType = "string"
+primitiveName NumberType = "number"
+primitiveName BooleanType = "boolean"
+primitiveName NullType = "null"
+primitiveName IntegerType = "integer"
 
 render :: (ref -> Text) -> Schema ref -> Value
 render _ (BooleanSchema b) = Bool b
@@ -318,9 +305,15 @@ render refName (Reference ref) = object ["$ref" .= refName ref]
 render refName (Constraints annotations rules) = Object (renderRules refName annotations rules)
 
 renderRules :: (ref -> Text) -> Annotations -> [Rule ref] -> Object
-renderRules refName annotations rules =
-  KM.fromList (concatMap fields rules ++ notes)
+renderRules refName annotations rules
+  | KM.size flat == length entries = flat
+  | otherwise = KM.fromList (("allOf" .= map (Object . KM.fromList) groups) : notes)
   where
+    -- Each rule has unique fields. If construction repeats a keyword across
+    -- rules, serialize them as separate conjuncts so no rule gets overwritten.
+    groups = map fields rules
+    entries = concat groups ++ notes
+    flat = KM.fromList entries
     notes = catMaybes
       [ ("$comment" .=) <$> annotationComment annotations
       , ("title" .=) <$> annotationTitle annotations
@@ -347,15 +340,13 @@ renderRules refName annotations rules =
       [key .= bound | (key, o, x) <- numericKeywords, order == o, x == exclusive]
     fields (Size sized order bound) =
       [key .= bound | (key, s, o) <- sizeKeywords, s == sized, o == order]
-    primitiveName (Primitive kind) = kindName kind
-    primitiveName IntegerType = "integer"
 
 schemaValue :: ClosedSchema -> Value
 schemaValue (ClosedSchema definitions root) = case render namedRef root of
   Object fields -> Object (addDefinitions definitions fields)
   value -> value
 
-addDefinitions :: V.Vector (Schema (Ref scope)) -> Object -> Object
+addDefinitions :: V.Vector (Schema Ref) -> Object -> Object
 addDefinitions definitions fields = KM.insert "$schema" (String draft) $
   if V.null definitions then fields
   else KM.insert "definitions" (Object $ KM.fromList $
@@ -364,16 +355,22 @@ addDefinitions definitions fields = KM.insert "$schema" (String draft) $
 label :: Int -> Text
 label i = "s" <> T.pack (show i)
 
-namedRef :: Ref scope -> Text
+namedRef :: Ref -> Text
 namedRef (Ref i) = "#/definitions/" <> label i
 
 schemaDescription :: ClosedSchema -> Maybe Text
-schemaDescription (ClosedSchema definitions root) = go IntSet.empty root
+schemaDescription (ClosedSchema definitions root) = do
+  Constraints annotations _ <- rootSchema definitions root
+  annotationDescription annotations
+
+-- Follow only root references. A cycle or long chain can use the wrapped
+-- representation without preventing the validator from interpreting the bundle.
+rootSchema :: V.Vector (Schema Ref) -> Schema Ref -> Maybe (Schema Ref)
+rootSchema definitions = follow (64 :: Int)
   where
-    go seen (Reference (Ref i))
-      | IntSet.notMember i seen = go (IntSet.insert i seen) (definitions V.! i)
-    go _ (Constraints annotations _) = annotationDescription annotations
-    go _ _ = Nothing
+    follow 0 _ = Nothing
+    follow remaining (Reference (Ref i)) = follow (remaining - 1) (definitions V.! i)
+    follow _ schema = Just schema
 
 anyValue :: LocalSchema
 anyValue = BooleanSchema True
@@ -382,32 +379,31 @@ literal :: Value -> LocalSchema
 literal value = Constraints noAnnotations [Constant value]
 
 arrayOf :: LocalSchema -> LocalSchema
-arrayOf value = Constraints noAnnotations [Types (Primitive ArrayKind :| []), Items value]
+arrayOf value = Constraints noAnnotations [Types (ArrayType :| []), Items value]
 
 closedObject :: KM.KeyMap LocalSchema -> [Key] -> LocalSchema
-closedObject = objectWith
-
-objectWith :: KM.KeyMap (Schema ref) -> [Key] -> Schema ref
-objectWith props = Constraints noAnnotations . closedFields props
+closedObject props = Constraints noAnnotations . closedFields props
 
 closedFields :: KM.KeyMap (Schema ref) -> [Key] -> [Rule ref]
 closedFields props required =
-  [Types (Primitive ObjectKind :| []), ObjectFields (Just props) (Just required) (Just (BooleanSchema False))]
+  [Types (ObjectType :| []), ObjectFields (Just props) (Just required) (Just (BooleanSchema False))]
 
 intersectPolicy :: ClosedSchema -> LocalSchema -> ClosedSchema
 intersectPolicy (ClosedSchema definitions body) policy =
   ClosedSchema definitions (Constraints noAnnotations [AllOf (body :| [fmap absurd policy])])
 
-objectOnly :: ClosedSchema -> Maybe ObjectSchema
-objectOnly schema@(ClosedSchema definitions body)
-  | possibleKinds schema `Set.isSubsetOf` Set.singleton ObjectKind = case body of
-      Constraints notes rules -> Just (ObjectSchema definitions notes (objectType : filter (not . typeRule) rules))
-      rule -> Just (ObjectSchema definitions noAnnotations [objectType, AllOf (rule :| [])])
-  | otherwise = Nothing
-  where
-    objectType = Types (Primitive ObjectKind :| [])
-    typeRule (Types _) = True
-    typeRule _ = False
+asExplicitObject :: ClosedSchema -> Maybe ObjectSchema
+asExplicitObject (ClosedSchema definitions root) = do
+  Constraints notes rules <- rootSchema definitions root
+  if Types (ObjectType :| []) `elem` rules
+    then Just (ObjectSchema definitions notes rules)
+    else Nothing
+
+-- Each rule is a conjunct. Keep every upstream rule and add the policy
+-- independently, including when the upstream already uses allOf.
+restrictObject :: ObjectSchema -> LocalSchema -> ObjectSchema
+restrictObject (ObjectSchema definitions notes rules) policy =
+  ObjectSchema definitions notes (rules ++ [AllOf (fmap absurd policy :| [])])
 
 emptyObject :: ObjectSchema
 emptyObject = ObjectSchema V.empty noAnnotations (closedFields KM.empty [])
@@ -418,68 +414,32 @@ wrappedObject required (ClosedSchema definitions body) =
 
 objectValue :: ObjectSchema -> Object
 objectValue (ObjectSchema definitions notes rules) =
-  addDefinitions definitions (renderRules namedRef notes rules)
-
-asClosed :: ObjectSchema -> ClosedSchema
-asClosed (ObjectSchema definitions notes rules) = ClosedSchema definitions (Constraints notes rules)
-
-possibleKinds :: ClosedSchema -> Set Kind
-possibleKinds (ClosedSchema definitions root) = kinds definitions IntSet.empty (128 :: Int) root
-
-allKinds :: Set Kind
-allKinds = Set.fromList [minBound .. maxBound]
-
-kindOf :: Value -> Kind
-kindOf (Object _) = ObjectKind
-kindOf (Array _) = ArrayKind
-kindOf (String _) = StringKind
-kindOf (Number _) = NumberKind
-kindOf (Bool _) = BooleanKind
-kindOf Null = NullKind
-
-kinds :: V.Vector (Schema (Ref scope)) -> IntSet.IntSet -> Int -> Schema (Ref scope) -> Set Kind
-kinds definitions seen depth root
-  | depth <= 0 = allKinds
-  | otherwise = case root of
-      BooleanSchema True -> allKinds
-      BooleanSchema False -> Set.empty
-      Reference (Ref i)
-        | IntSet.member i seen -> allKinds
-        | otherwise -> kinds definitions (IntSet.insert i seen) (depth - 1) (definitions V.! i)
-      Constraints _ rules -> foldr (Set.intersection . infer) allKinds rules
-  where
-    child = kinds definitions seen (depth - 1)
-    infer (Types ts) = Set.fromList (toList (fmap primitiveKind ts))
-    infer (Constant value) = Set.singleton (kindOf value)
-    infer (Enumeration entries) = Set.fromList (toList (fmap kindOf entries))
-    infer (AllOf schemas) = foldr (Set.intersection . child) allKinds schemas
-    infer (AnyOf schemas) = foldMap child schemas
-    infer (OneOf schemas) = foldMap child schemas
-    infer _ = allKinds
-    primitiveKind (Primitive kind) = kind
-    primitiveKind IntegerType = NumberKind
+  addDefinitions definitions (KM.insert "type" (String "object") (renderRules namedRef notes rules))
 
 acceptsIntegerIds :: ClosedSchema -> Bool
-acceptsIntegerIds (ClosedSchema definitions root) = accepts IntSet.empty root
+acceptsIntegerIds (ClosedSchema definitions root) =
+  case rootSchema definitions root of
+    Just (Constraints _ [Types types]) -> isNumeric types || isTypeUnion types
+    Just (Constraints _ [AnyOf (left :| [right])]) -> compatiblePair left right
+    Just (Constraints _ [OneOf (left :| [right])]) -> compatiblePair left right
+    _ -> False
   where
-    accepts _ (BooleanSchema b) = b
-    accepts seen (Reference (Ref i)) =
-      IntSet.notMember i seen && accepts (IntSet.insert i seen) (definitions V.! i)
-    accepts seen (Constraints _ rules) = all supported rules
-      where
-        supported (Types ts) = any (`elem` [IntegerType, Primitive NumberKind]) ts
-        supported (AllOf schemas) = all (accepts seen) schemas
-        supported (AnyOf schemas) = any (accepts seen) schemas
-        supported (OneOf schemas) =
-          case filter (Set.member NumberKind . kinds definitions seen 128) (toList schemas) of
-            [unambiguous] -> accepts seen unambiguous
-            _ -> False
-        supported _ = False
+    isNumeric (t :| []) = t == IntegerType || t == NumberType
+    isNumeric _ = False
+    isTypeUnion (a :| [b]) =
+      (a == StringType && isNumeric (b :| [])) || (b == StringType && isNumeric (a :| []))
+    isTypeUnion _ = False
+    compatiblePair left right =
+      case (rootSchema definitions left, rootSchema definitions right) of
+        (Just (Constraints _ [Types a]), Just (Constraints _ [Types b])) ->
+          (a == StringType :| [] && isNumeric b) || (b == StringType :| [] && isNumeric a)
+        _ -> False
 
 data Validation a = Valid a | Invalid Text | ResourceExhausted deriving (Eq, Show, Functor)
 
 validateObject :: ObjectSchema -> Object -> Validation Object
-validateObject schema fields = fields <$ validateSchema (asClosed schema) (Object fields)
+validateObject (ObjectSchema definitions notes rules) fields =
+  fields <$ validateSchema (ClosedSchema definitions (Constraints notes rules)) (Object fields)
 
 validateSchema :: ClosedSchema -> Value -> Validation Value
 validateSchema (ClosedSchema definitions root) value =
@@ -526,9 +486,14 @@ validateSchema (ClosedSchema definitions root) value =
         (_, Just rule) -> sub rule field
         _ -> pure True
 
-    hasType input (Primitive kind) = kindOf input == kind
+    hasType (Object _) ObjectType = True
+    hasType (Array _) ArrayType = True
+    hasType (String _) StringType = True
+    hasType (Number _) NumberType = True
+    hasType (Bool _) BooleanType = True
+    hasType Null NullType = True
     hasType (Number n) IntegerType = isInteger n
-    hasType _ IntegerType = False
+    hasType _ _ = False
 
     sizeOf StringSize (String s) = Just (T.length s)
     sizeOf ArraySize (Array a) = Just (V.length a)

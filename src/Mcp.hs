@@ -12,7 +12,7 @@ import qualified Bridge
 import Daemon (Discovery)
 import qualified MCP.Server as MCP
 import McpHttp
-import Rpc (Outcome (..), FailureReason (..))
+import Bridge (Outcome (..), FailureReason (..))
 import Schema
 import ToolPolicy (Policy)
 
@@ -43,7 +43,7 @@ serverInfo = MCP.McpServerInfo "codex-mcp" version $
 handlers :: Duration -> Bridge.Bridge -> MCP.McpServerHandlers
 handlers duration bridge = MCP.noHandlers { MCP.tools = Just (list, call) }
   where
-    list _ = Bridge.listTools bridge definition
+    list _ = map definition <$> Bridge.listTools bridge
     call _ name arguments = do
       result <- Bridge.callTool duration bridge name $
         KM.fromList [(Key.fromText key, value) | (key, value) <- Map.toList arguments]

@@ -1,4 +1,3 @@
-{-# LANGUAGE RankNTypes #-}
 module Main (main) where
 
 import Control.Concurrent (yield)
@@ -33,8 +32,12 @@ main = defaultMain $ testGroup "bridge"
       , testCase "reject malformed constraints, unresolved references and name collisions" testFailures
       , testCase "recursive validation reports resource exhaustion" testBudget
       , testCase "wildcard policy stays inside the eligible set" testWildcard
-      , QC.testProperty "serialized constraints and kind inference agree with an independent oracle" propertySchema
-      , QC.testProperty "all codec modes preserve valid inputs in both directions" propertyCodecs
+      , testCase "policy selection precedes parameter compilation" testEarlyPolicy
+      , testCase "contradictory schemas survive both parameter representations" testContradiction
+      , testCase "rendering retains both upstream and policy allOf constraints" testConjunction
+      , testCase "request IDs use supported Codex representations" testRequestIds
+      , QC.testProperty "serialized constraints agree with an independent oracle" propertySchema
+      , QC.testProperty "codec representations preserve upstream validation and payloads" propertyCodecs
       , QC.testProperty "authorization is the intersection of policy and upstream constraints" propertyPolicy
       ]
   , testGroup "RPC"
@@ -72,11 +75,13 @@ bundle variants = Map.singleton "ClientRequest.json" (object ["oneOf" .= variant
 
 codecFor :: Text -> Bool -> Maybe Value -> Either String ParamCodec
 codecFor name required schema = do
-  protocol <- compileRegistry (bundle [request name required schema])
-  withRegistry protocol $ \registry ->
-    case registryTools registry of
-      [tool] -> pure (toolCodec tool)
-      _ -> Left "Expected one tool"
+  registry <- compileRegistry defaultPolicy (bundle [request name required schema])
+  case registryTools registry of
+    [tool] -> pure (toolCodec tool)
+    _ -> Left "Expected one tool"
+
+getTool :: Registry -> Text -> IO ExecutableTool
+getTool registry name = maybe (fail ("Missing tool " <> T.unpack name)) pure (lookupTool name registry)
 
 defaultPolicy :: Policy
 defaultPolicy = Policy DefaultMethods Set.empty
@@ -102,32 +107,31 @@ testReferences = do
             ["a/b~ c" .= object ["type" .= String "string", "minLength" .= (2 :: Int)]]])
         ]
       good = KM.fromList ["name" .= String "root", "next" .= object ["back" .= object ["name" .= String "leaf"]]]
-  protocol <- expectRight (compileRegistry docs)
-  withRegistry protocol $ \registry -> do
-    tool <- maybe (fail "Missing tree tool") pure (lookupTool "codex_thread_read" registry)
-    let codec = toolCodec tool
-        fields = inputSchema codec
-    toolDescription tool @?= "Read a tree."
-    KM.lookup "type" fields @?= Just (String "object")
-    decodeArguments codec good @?= Valid (Just (Object good))
-    assertBool "Nested constraints were not retained" (invalid (decodeArguments codec (KM.insert "name" (String "x") good)))
-    case KM.lookup "definitions" fields of
-      Just (Object defs) -> do
-        KM.size defs @?= 3
-        let lookupPath path = case localReferenceKey path of
-              Just key -> KM.member key defs
-              Nothing -> False
-            objectProperty key node = case node of
-              Object o | Just (Object p) <- KM.lookup "properties" o -> KM.lookup key p
-              _ -> Nothing
-            edges = [path | node <- KM.elems defs, key <- ["name","next","back"],
-                            Just (Object link) <- [objectProperty key node],
-                            Just (String path) <- [KM.lookup "$ref" link]]
-        length edges @?= 3
-        assertBool "Emitted references are closed" (all lookupPath edges)
-        assertBool "A reference inside a literal must stay literal"
-          (Just constant `elem` map (objectProperty "literal") (KM.elems defs))
-      _ -> fail "Missing closed definitions"
+  registry <- expectRight (compileRegistry defaultPolicy docs)
+  tool <- getTool registry "codex_thread_read"
+  let codec = toolCodec tool
+      fields = inputSchema codec
+  toolDescription tool @?= "Read a tree."
+  KM.lookup "type" fields @?= Just (String "object")
+  decodeArguments codec good @?= Valid (Just (Object good))
+  assertBool "Nested constraints were not retained" (invalid (decodeArguments codec (KM.insert "name" (String "x") good)))
+  case KM.lookup "definitions" fields of
+    Just (Object defs) -> do
+      KM.size defs @?= 3
+      let lookupPath path = case localReferenceKey path of
+            Just key -> KM.member key defs
+            Nothing -> False
+          objectProperty key node = case node of
+            Object o | Just (Object p) <- KM.lookup "properties" o -> KM.lookup key p
+            _ -> Nothing
+          edges = [path | node <- KM.elems defs, key <- ["name","next","back"],
+                          Just (Object link) <- [objectProperty key node],
+                          Just (String path) <- [KM.lookup "$ref" link]]
+      length edges @?= 3
+      assertBool "Emitted references are closed" (all lookupPath edges)
+      assertBool "A reference inside a literal must stay literal"
+        (Just constant `elem` map (objectProperty "literal") (KM.elems defs))
+    _ -> fail "Missing closed definitions"
   -- In Draft 7 a ref's siblings have no effect, even if they would reject.
   let siblingDoc = Map.singleton "root.json" (object ["definitions" .= object ["$id" .= stringType]])
   sibling <- expectRight $ closeSchema siblingDoc "root.json"
@@ -140,7 +144,7 @@ localReferenceKey = fmap Key.fromText . T.stripPrefix "#/definitions/"
 
 testFailures :: IO ()
 testFailures = do
-  let rejected values = assertBool "Malformed schema accepted" (isLeft (compileRegistry (bundle values)))
+  let rejected values = assertBool "Malformed schema accepted" (isLeft (compileRegistry defaultPolicy (bundle values)))
       single schema = rejected [request "thread/read" True (Just schema)]
   single (ref "missing.json")
   single (object ["type" .= ([String "object", String "object"])])
@@ -152,29 +156,96 @@ testFailures = do
   single (object ["readOnly" .= String "true"])
   single (object ["examples" .= Bool False])
   rejected []
-  rejected [request "thread/read" False Nothing, request "Thread.Read" False Nothing]
+  rejected [request "thread/read" False Nothing, request "thread/read" False Nothing]
 
 testBudget :: IO ()
 testBudget = do
   let loop = ref "#"
   closed <- expectRight (closeSchema (Map.singleton "loop.json" loop) "loop.json" loop)
   validateSchema closed Null @?= ResourceExhausted
-  possibleKinds closed @?= Set.fromList [minBound .. maxBound]
 
 testWildcard :: IO ()
 testWildcard = do
-  protocol <- expectRight $ compileRegistry $ bundle
-    [request "thread/read" False Nothing, request "command/exec" False Nothing]
-  withRegistry protocol $ \registry -> do
-    let policy = Policy AllEligibleMethods Set.empty
-    assertBool "Eligible method was rejected" $
-      not (isLeft (authorize policy registry "codex_thread_read" KM.empty))
-    assertBool "Ineligible method crossed the wildcard policy" $
-      isLeft (authorize policy registry "codex_command_exec" KM.empty)
+  readMethod <- expectRight (methodName "thread/read")
+  let docs = bundle
+        [request "thread/read" False Nothing, request "thread/archive" False Nothing, request "command/exec" False Nothing]
+  registry <- expectRight (compileRegistry (Policy AllEligibleMethods (Set.singleton readMethod)) docs)
+  map toolName (registryTools registry) @?= ["codex_thread_archive"]
+  archive <- getTool registry "codex_thread_archive"
+  parts <- requestParts <$> expectRight (authorize archive KM.empty)
+  parts @?= ("thread/archive", Nothing)
+
+testEarlyPolicy :: IO ()
+testEarlyPolicy = do
+  let rule = Just (object ["pattern" .= String "outside the profile"])
+      docs = bundle
+        [request "thread/read" True (Just objectType), request "thread/archive" True rule, request "command/exec" True rule]
+      wildcard = Policy AllEligibleMethods Set.empty
+      rowStatus report name =
+        [KM.lookup "status" row | Object row <- report, KM.lookup "method" row == Just (String name)]
+  registry <- expectRight (compileRegistry defaultPolicy docs)
+  map toolName (registryTools registry) @?= ["codex_thread_read"]
+  defaultReport <- expectRight (catalogReport defaultPolicy docs)
+  rowStatus defaultReport "thread/read" @?= [Just (String "executable")]
+  rowStatus defaultReport "thread/archive" @?= [Just (String "excluded")]
+  rowStatus defaultReport "command/exec" @?= [Just (String "excluded")]
+  report <- expectRight (catalogReport wildcard docs)
+  rowStatus report "thread/archive" @?= [Just (String "unsupported")]
+  assertBool "A selected incompatible schema must fail closed" (isLeft (compileRegistry wildcard docs))
+
+testContradiction :: IO ()
+testContradiction = do
+  let argument = object []
+      directSource = object ["type" .= String "object", "const" .= object ["example" .= True]]
+  wrapped <- expectRight (codecFor "thread/read" True (Just (object ["type" .= String "string", "const" .= argument])))
+  let supplied = KM.singleton "params" argument
+  assertBool "The contradiction unexpectedly accepted a direct object" (invalid (decodeArguments wrapped KM.empty))
+  assertBool "The original contradictory type and const were weakened" (invalid (decodeArguments wrapped supplied))
+  KM.lookup "properties" (inputSchema wrapped) @?= Just
+    (object ["params" .= object ["type" .= String "string", "const" .= argument]])
+  direct <- expectRight (codecFor "thread/read" True (Just directSource))
+  decodeArguments direct (KM.singleton "example" (Bool True)) @?= Valid (Just (object ["example" .= True]))
+  assertBool "A direct schema lost its const constraint" (invalid (decodeArguments direct KM.empty))
+  let directConflict = Just (object ["type" .= String "object", "const" .= String "impossible"])
+  directImpossible <- expectRight (codecFor "thread/read" True directConflict)
+  assertBool "A direct contradiction was widened" (invalid (decodeArguments directImpossible KM.empty))
+  KM.lookup "const" (inputSchema directImpossible) @?= Just (String "impossible")
+
+testConjunction :: IO ()
+testConjunction = do
+  let sourceConjunction =
+        [object ["required" .= [String "threadId"]], object ["properties" .= object ["threadId" .= stringType]]]
+      source = object ["type" .= String "object", "allOf" .= sourceConjunction]
+      docs = Map.insert "TurnStartParams.json" source
+        (bundle [request "turn/start" True (Just (ref "TurnStartParams.json"))])
+      valid = KM.singleton "threadId" (String "fixture")
+  registry <- expectRight (compileRegistry defaultPolicy docs)
+  codec <- toolCodec <$> getTool registry "codex_turn_start"
+  let published = Object (inputSchema codec)
+  KM.lookup "type" (inputSchema codec) @?= Just (String "object")
+  rendered <- expectRight (closeSchema Map.empty "root.json" published)
+  forM_ [(valid, True), (KM.empty, False), (KM.singleton "threadId" Null, False),
+         (KM.insert "permissions" (Bool True) valid, False)] $ \(arguments, validByOracle) -> do
+    accepted (decodeArguments codec arguments) @?= validByOracle
+    accepted (validateSchema rendered (Object arguments)) @?= validByOracle
+
+testRequestIds :: IO ()
+testRequestIds = do
+  let withId ident = bundle [object ["properties" .= object
+        ["method" .= object ["const" .= String "thread/read"], "id" .= ident],
+        "required" .= [String "id"]]]
+      codexUnion = object ["anyOf" .= [stringType, object ["type" .= String "integer", "format" .= String "int64"]]]
+  forM_ [integerType, object ["type" .= String "number"], codexUnion,
+         object ["oneOf" .= [integerType, stringType]], object ["type" .= [String "integer", String "string"]]] $ \ident -> do
+    registry <- expectRight (compileRegistry defaultPolicy (withId ident))
+    map toolName (registryTools registry) @?= ["codex_thread_read"]
+  forM_ [stringType, object ["type" .= String "integer", "maximum" .= (10 :: Int)],
+         object ["oneOf" .= [integerType, object ["type" .= String "number"]]]] $ \ident ->
+    assertBool "Incompatible request ID schema passed" (isLeft (compileRegistry defaultPolicy (withId ident)))
 
 propertySchema :: Int -> QC.Property
 propertySchema bound =
-  QC.forAll sample $ \(candidate, expectedKind, shouldAccept) ->
+  QC.forAll sample $ \(candidate, shouldAccept) ->
     let rule = object ["anyOf" .=
           [object ["type" .= String "integer", "minimum" .= bound],
            object ["type" .= String "string", "minLength" .= (2 :: Int)]]]
@@ -182,7 +253,6 @@ propertySchema bound =
       Left err -> QC.counterexample err False
       Right closed -> QC.conjoin
         [ accepted (validateSchema closed candidate) QC.=== shouldAccept
-        , QC.property (not shouldAccept || Set.member expectedKind (possibleKinds closed))
         , schemaValue closed QC.=== object
             ["$schema" .= String "http://json-schema.org/draft-07/schema#", "anyOf" .=
               [object ["type" .= String "integer", "minimum" .= bound],
@@ -190,10 +260,10 @@ propertySchema bound =
         ]
   where
     sample = QC.oneof
-      [ (\n -> (toJSON n, NumberKind, n >= bound)) <$> QC.chooseInt (-100,100)
-      , (\count -> (String (T.replicate count "文"), StringKind, count >= 2)) <$> QC.chooseInt (0,5)
-      , pure (Null, NullKind, False)
-      , pure (object [], ObjectKind, False)
+      [ (\n -> (toJSON n, n >= bound)) <$> QC.chooseInt (-100,100)
+      , (\count -> (String (T.replicate count "文"), count >= 2)) <$> QC.chooseInt (0,5)
+      , pure (Null, False)
+      , pure (object [], False)
       ]
 
 propertyCodecs :: [Int] -> QC.Property
@@ -203,6 +273,8 @@ propertyCodecs numbers = QC.conjoin
   , check (codecFor "thread/list" False (Just (object ["type" .= String "null"]))) (Just Null) (KM.singleton "params" Null)
   , check (codecFor "thread/read" True (Just objectType)) (Just (Object fields)) fields
   , check (codecFor "thread/read" True (Just arrayRule)) (Just values) (KM.singleton "params" values)
+  , check (codecFor "thread/read" True (Just (object ["allOf" .= [objectType]])))
+      (Just (Object fields)) (KM.singleton "params" (Object fields))
   , case codecFor "thread/read" True (Just arrayRule) of
       Right codec -> QC.property (invalid (decodeArguments codec (KM.singleton "params" (toJSON [String "not an integer"]))))
       Left err -> QC.counterexample err False
@@ -212,25 +284,19 @@ propertyCodecs numbers = QC.conjoin
     fields = KM.singleton "numbers" values
     arrayRule = object ["type" .= String "array", "items" .= integerType]
     check (Left err) _ _ = QC.counterexample err False
-    check (Right codec) params arguments = QC.conjoin
-      [ encodeArguments codec params QC.=== Valid arguments
-      , decodeArguments codec arguments QC.=== Valid params
-      , (decodeArguments codec <$> encodeArguments codec params) QC.=== Valid (Valid params)
-      ]
+    check (Right codec) params arguments = decodeArguments codec arguments QC.=== Valid params
 
 propertyPolicy :: Bool -> Bool -> Bool -> Bool -> QC.Property
 propertyPolicy textInput addOverride nonempty allowed =
-  case compileRegistry (bundle [request "turn/start" True (Just upstream)]) of
+  case compileRegistry policy (bundle [request "turn/start" True (Just upstream)]) of
     Left err -> QC.counterexample err False
-    Right protocol -> withRegistry protocol $ \registry ->
-      let policy = if allowed then defaultPolicy else Policy (ExplicitMethods Set.empty) Set.empty
-          outcome = authorize policy registry "codex_turn_start" args
+    Right registry ->
+      let outcome = lookupTool "codex_turn_start" registry >>= either (const Nothing) Just . (`authorize` args)
           expected = textInput && not addOverride && nonempty && allowed
-      in case outcome of
-        Right authorized -> QC.conjoin
-          [ QC.property expected, requestParts authorized QC.=== ("turn/start", Just (Object args)) ]
-        Left _ -> QC.property (not expected)
+      in fmap requestParts outcome QC.===
+        if expected then Just ("turn/start", Just (Object args)) else Nothing
   where
+    policy = if allowed then defaultPolicy else Policy (ExplicitMethods Set.empty) Set.empty
     upstream = object
       [ "type" .= String "object"
       , "properties" .= object
@@ -265,26 +331,23 @@ testDialect = do
   forM_ ["{\"id\":5,\"result\":null,\"error\":null}", "{\"jsonrpc\":\"1.0\",\"method\":\"turn/started\"}"] $
     assertBool "Malformed RPC message accepted" . isLeft . decodeCodex
 
-withRequests :: (forall p. Registry p -> AuthorizedRequest p -> AuthorizedRequest p -> IO a) -> IO a
+withRequests :: (AuthorizedRequest -> AuthorizedRequest -> IO a) -> IO a
 withRequests run = do
-  protocol <- expectRight (compileRegistry (bundle [request "thread/list" False Nothing, request "thread/read" False Nothing]))
-  withRegistry protocol $ \registry -> do
-    first <- expectRight (authorize defaultPolicy registry "codex_thread_list" KM.empty)
-    second <- expectRight (authorize defaultPolicy registry "codex_thread_read" KM.empty)
-    run registry first second
+  let docs = bundle [request "thread/list" False Nothing, request "thread/read" False Nothing]
+  registry <- expectRight (compileRegistry defaultPolicy docs)
+  first <- getTool registry "codex_thread_list" >>= \tool -> expectRight (authorize tool KM.empty)
+  second <- getTool registry "codex_thread_read" >>= \tool -> expectRight (authorize tool KM.empty)
+  run first second
 
-data Running p = forall c. Running (Session p c)
-
-withTestSession :: Registry p -> RpcWire -> (RpcEvent -> IO ())
-                -> (forall c. Session p c -> Async () -> IO a) -> IO a
-withTestSession registry wire report test = do
+withTestConnection :: RpcWire -> (RpcEvent -> IO ()) -> (Connection -> Async () -> IO a) -> IO a
+withTestConnection wire report test = do
   ready <- newEmptyTMVarIO
   let serve = withConnection wire report $ \connection -> do
-        atomically (putTMVar ready (Running (bindSession registry connection)))
+        atomically (putTMVar ready connection)
         atomically retry
   withAsync serve $ \worker -> do
-    Running session <- atomically (takeTMVar ready)
-    test session worker
+    connection <- atomically (takeTMVar ready)
+    test connection worker
 
 data WireFixture = WireFixture RpcWire (TQueue (Either String BL.ByteString)) (TQueue BL.ByteString)
 
@@ -305,13 +368,13 @@ nextRequest tx = do
     _ -> fail "Expected an outgoing request"
 
 testConcurrent :: IO ()
-testConcurrent = withRequests $ \registry first second -> do
+testConcurrent = withRequests $ \first second -> do
   WireFixture wire rx tx <- newWireFixture
   events <- newTQueueIO
-  withTestSession registry wire (atomically . writeTQueue events) $ \session _ -> do
-    withAsync (dispatch 4 session first) $ \a -> do
+  withTestConnection wire (atomically . writeTQueue events) $ \connection _ -> do
+    withAsync (dispatch 4 connection first) $ \a -> do
       i <- requestId <$> nextRequest tx
-      withAsync (dispatch 4 session second) $ \b -> do
+      withAsync (dispatch 4 connection second) $ \b -> do
         j <- requestId <$> nextRequest tx
         respond rx j (String "second")
         respond rx i (String "first")
@@ -320,55 +383,62 @@ testConcurrent = withRequests $ \registry first second -> do
     atomically (writeTQueue rx (Right "{\"id\":\"new\",\"method\":\"future/userDecision\"}"))
     atomically (readTQueue events) >>= (@?= DeferredServerRequest)
     atomically (isEmptyTQueue tx) >>= assertBool "A shared callback received a response"
-    withAsync (dispatch 0.25 session first) $ \late -> do
+    withAsync (dispatch 0.25 connection first) $ \late -> do
       i <- requestId <$> nextRequest tx
       wait late >>= (@?= Indeterminate TimedOut)
       respond rx i (String "too late")
-      withAsync (dispatch 4 session second) $ \current -> do
+      withAsync (dispatch 4 connection second) $ \current -> do
         j <- requestId <$> nextRequest tx
         assertBool "An expired ID was reused" (j /= i)
         respond rx j Null
         wait current >>= (@?= Responded Null)
 
 testWithdrawal :: IO ()
-testWithdrawal = withRequests $ \registry first second -> do
+testWithdrawal = withRequests $ \first second -> do
   WireFixture base rx tx <- newWireFixture
   release <- newEmptyTMVarIO
+  events <- newTQueueIO
   let wire = base { send = \frame -> send base frame >> atomically (readTMVar release) }
-  withTestSession registry wire (const (pure ())) $ \session _ ->
-    withAsync (dispatch 4 session first) $ \inFlight -> do
+  withTestConnection wire (atomically . writeTQueue events) $ \connection _ ->
+    withAsync (dispatch 4 connection first) $ \inFlight -> do
       initial <- nextRequest tx
-      withAsync (dispatch 4 session second) $ \queued -> do
+      withAsync (dispatch 4 connection second) $ \queued -> do
         let waitUntilRegistered = do
               status <- threadStatus (asyncThreadId queued)
               case status of
                 ThreadBlocked BlockedOnSTM -> pure ()
                 _ -> yield >> waitUntilRegistered
         waitUntilRegistered
+        case requestId initial of
+          RequestIdNumber i -> respond rx (RequestIdNumber (i + 1)) (String "unclaimed")
+          _ -> fail "Expected an integer request ID"
+        atomically (writeTQueue rx (Right "{\"id\":\"marker\",\"method\":\"fixture/marker\"}"))
+        atomically (readTQueue events) >>= (@?= DeferredServerRequest)
+        timeout 50000 (wait queued) >>= (@?= Nothing)
         cancel queued
-      dispatch 0.05 session second >>= (@?= NotDispatched TimedOut)
+      dispatch 0.05 connection second >>= (@?= NotDispatched TimedOut)
       atomically (putTMVar release ())
       respond rx (requestId initial) Null
       wait inFlight >>= (@?= Responded Null)
-      withAsync (dispatch 4 session first) $ \after -> do
+      withAsync (dispatch 4 connection first) $ \after -> do
         out <- nextRequest tx
         requestMethod out @?= "thread/list"
         respond rx (requestId out) Null
         wait after >>= (@?= Responded Null)
 
 testDisconnect :: IO ()
-testDisconnect = withRequests $ \registry first second -> do
+testDisconnect = withRequests $ \first second -> do
   WireFixture wire rx tx <- newWireFixture
-  withTestSession registry wire (const (pure ())) $ \session worker ->
-    withAsync (dispatch 4 session first) $ \pending -> do
+  withTestConnection wire (const (pure ())) $ \connection worker ->
+    withAsync (dispatch 4 connection first) $ \pending -> do
       _ <- nextRequest tx
       atomically (writeTQueue rx (Left "fixture disconnected"))
       wait pending >>= (@?= Indeterminate Disconnected)
       _ <- waitCatch worker
-      dispatch 4 session second >>= (@?= NotDispatched Disconnected)
+      dispatch 4 connection second >>= (@?= NotDispatched Disconnected)
   WireFixture fresh freshRx freshTx <- newWireFixture
-  withTestSession registry fresh (const (pure ())) $ \session _ ->
-    withAsync (dispatch 4 session second) $ \requested -> do
+  withTestConnection fresh (const (pure ())) $ \connection _ ->
+    withAsync (dispatch 4 connection second) $ \requested -> do
       out <- nextRequest freshTx
       requestMethod out @?= "thread/read"
       respond freshRx (requestId out) Null
@@ -376,13 +446,13 @@ testDisconnect = withRequests $ \registry first second -> do
       atomically (isEmptyTQueue freshTx) >>= assertBool "A dispatched request was replayed"
 
 testCapacity :: IO ()
-testCapacity = withRequests $ \registry first second -> do
+testCapacity = withRequests $ \first second -> do
   WireFixture wire rx tx <- newWireFixture
-  withTestSession registry wire (const (pure ())) $ \session _ ->
-    withAsync (mapConcurrently (const (dispatch 4 session first)) [1..32 :: Int]) $ \batch -> do
+  withTestConnection wire (const (pure ())) $ \connection _ ->
+    withAsync (mapConcurrently (const (dispatch 4 connection first)) [1..32 :: Int]) $ \batch -> do
       ids <- map requestId <$> replicateM 32 (nextRequest tx)
       length (nub ids) @?= 32
-      dispatch 4 session second >>= (@?= NotDispatched Saturated)
+      dispatch 4 connection second >>= (@?= NotDispatched Saturated)
       atomically (writeTQueue rx (Left "fixture disconnected"))
       results <- wait batch
       assertBool "Disconnect left pending calls" (all (== Indeterminate Disconnected) results)

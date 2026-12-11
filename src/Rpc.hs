@@ -1,9 +1,6 @@
-{-# LANGUAGE NoPolyKinds #-}
-{-# LANGUAGE RankNTypes #-}
-{-# LANGUAGE RoleAnnotations #-}
 module Rpc
   ( RpcWire (..), RpcEvent (..), Outcome (..), FailureReason (..)
-  , Connection, Session, withConnection, bindSession, sessionOpen
+  , Connection, withConnection, connectionOpen
   , initialize, initialized, dispatch, encodeCodex, decodeCodex
   ) where
 
@@ -19,7 +16,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.IntMap.Strict as Pending
 import Data.Text (Text)
 import MCP.Server.JsonRpc
-import Schema (AuthorizedRequest, Registry, requestParts)
+import Schema (AuthorizedRequest, requestParts)
 import System.Timeout (timeout)
 
 data RpcWire = RpcWire
@@ -37,16 +34,12 @@ data Outcome a
 
 data RpcEvent = Notification JsonRpcNotification | DeferredServerRequest deriving (Eq, Show)
 
-type role Connection nominal
-data Connection connection = Connection
+data Connection = Connection
   { pending :: TVar (Maybe (Pending.IntMap Pending))
   , nextId :: TVar Int
   , outgoing :: TBQueue Outgoing
   , events :: TBQueue RpcEvent
   }
-
-type role Session nominal nominal
-newtype Session protocol connection = Session (Connection connection)
 
 type Reply = TMVar (Outcome Value)
 data Pending = Queued Text (Maybe Value) Reply | Claimed Reply
@@ -95,9 +88,8 @@ decodeCodex bytes = eitherDecode bytes >>= parseEither (withObject "Codex JSON-R
             _ -> fail "Expected exactly one result or error"
         _ -> fail "Expected a method or response ID"
 
--- A fresh connection scope owns the queues and pending IDs, even when a
--- reconnect reuses the same protocol. Nothing migrates out of this scope.
-withConnection :: RpcWire -> (RpcEvent -> IO ()) -> (forall connection. Connection connection -> IO ()) -> IO ()
+-- Reconnects always allocate new queues and a new pending request table.
+withConnection :: RpcWire -> (RpcEvent -> IO ()) -> (Connection -> IO ()) -> IO ()
 withConnection wire report run = do
   connection <- atomically $ Connection <$> newTVar (Just Pending.empty) <*> newTVar 1
                          <*> newTBQueue 64 <*> newTBQueue 128
@@ -105,22 +97,17 @@ withConnection wire report run = do
       reports = forever (atomically (readTBQueue (events connection)) >>= report)
   withAsync reports $ \_ -> race_ workers (run connection)
 
--- Trusted transport wiring pairs the registry with the version-checked
--- connection. The tool-facing execution API cannot change either index.
-bindSession :: Registry protocol -> Connection connection -> Session protocol connection
-bindSession _ = Session
+connectionOpen :: Connection -> STM Bool
+connectionOpen connection = maybe False (const True) <$> readTVar (pending connection)
 
-sessionOpen :: Session protocol connection -> STM Bool
-sessionOpen (Session connection) = maybe False (const True) <$> readTVar (pending connection)
-
-initialize :: Connection connection -> Bool -> IO (Outcome Value)
+initialize :: Connection -> Bool -> IO (Outcome Value)
 initialize connection experimental =
   call 5 connection "initialize" (Just (object
     [ "clientInfo" .= object ["name" .= String "codex_mcp_bridge", "version" .= version]
     , "capabilities" .= object ["experimentalApi" .= experimental]
     ]))
 
-initialized :: Connection connection -> IO ()
+initialized :: Connection -> IO ()
 initialized connection = do
   ack <- newEmptyTMVarIO
   atomically $ do
@@ -128,11 +115,11 @@ initialized connection = do
     writeTBQueue (outgoing connection) (SendNotification (makeNotification "initialized" Nothing) ack)
   atomically $ takeTMVar ack `orElse` (ensureConnected connection >> retry)
 
-dispatch :: Duration -> Session protocol connection -> AuthorizedRequest protocol -> IO (Outcome Value)
-dispatch duration (Session connection) authorized =
+dispatch :: Duration -> Connection -> AuthorizedRequest -> IO (Outcome Value)
+dispatch duration connection authorized =
   uncurry (call duration connection) (requestParts authorized)
 
-call :: Duration -> Connection connection -> Text -> Maybe Value -> IO (Outcome Value)
+call :: Duration -> Connection -> Text -> Maybe Value -> IO (Outcome Value)
 call duration connection method params = mask $ \restore -> do
   registered <- atomically (registerRequest connection method params)
   case registered of
@@ -146,7 +133,7 @@ call duration connection method params = mask $ \restore -> do
       restore wait `finally` atomically (withdrawRequest connection i)
 
 -- Admission owns both the ID and the writer slot or changes neither.
-registerRequest :: Connection c -> Text -> Maybe Value -> STM (Either FailureReason (Int, Reply))
+registerRequest :: Connection -> Text -> Maybe Value -> STM (Either FailureReason (Int, Reply))
 registerRequest connection method params = do
   active <- readTVar (pending connection)
   full <- isFullTBQueue (outgoing connection)
@@ -163,7 +150,7 @@ registerRequest connection method params = do
 
 -- This is the writer's linearization point. Removing an entry before claim
 -- prevents any write. After claim even a write failure leaves uncertainty.
-claimRequest :: Connection c -> Int -> STM (Maybe JsonRpcRequest)
+claimRequest :: Connection -> Int -> STM (Maybe JsonRpcRequest)
 claimRequest connection i = do
   active <- readTVar (pending connection)
   case active of
@@ -174,7 +161,7 @@ claimRequest connection i = do
 
 -- Only a claimed request may have a reply. Removing ownership and publishing
 -- the result are one transaction, including races with timeout and close.
-resolveRequest :: Connection c -> Int -> Outcome Value -> STM ()
+resolveRequest :: Connection -> Int -> Outcome Value -> STM ()
 resolveRequest connection i result = do
   active <- readTVar (pending connection)
   forM_ active $ \current -> case Pending.lookup i current of
@@ -183,7 +170,7 @@ resolveRequest connection i result = do
       putTMVar reply result
     _ -> pure ()
 
-expireRequest :: Connection c -> Int -> STM (Outcome Value)
+expireRequest :: Connection -> Int -> STM (Outcome Value)
 expireRequest connection i = do
   active <- readTVar (pending connection)
   case active >>= Pending.lookup i of
@@ -191,10 +178,10 @@ expireRequest connection i = do
     -- The reply transaction won. The caller's left STM branch consumes it.
     Nothing -> retry
 
-withdrawRequest :: Connection c -> Int -> STM ()
+withdrawRequest :: Connection -> Int -> STM ()
 withdrawRequest connection i = modifyTVar' (pending connection) (fmap (Pending.delete i))
 
-disconnectAll :: Connection c -> STM ()
+disconnectAll :: Connection -> STM ()
 disconnectAll connection = do
   active <- stateTVar (pending connection) (,Nothing)
   forM_ active $ mapM_ $ \entry -> case entry of
@@ -205,11 +192,11 @@ terminal :: Pending -> FailureReason -> Outcome a
 terminal (Queued _ _ _) = NotDispatched
 terminal (Claimed _) = Indeterminate
 
-ensureConnected :: Connection c -> STM ()
+ensureConnected :: Connection -> STM ()
 ensureConnected connection =
   readTVar (pending connection) >>= maybe (throwSTM (userError "Codex disconnected while sending a notification")) (const (pure ()))
 
-writer :: RpcWire -> Connection c -> IO ()
+writer :: RpcWire -> Connection -> IO ()
 writer wire connection = forever $ do
   job <- atomically $ do
     next <- readTBQueue (outgoing connection)
@@ -223,7 +210,7 @@ writer wire connection = forever $ do
       Nothing -> fail "Timed out writing to the Codex socket"
       Just () -> atomically (forM_ ack (`putTMVar` ()))
 
-reader :: RpcWire -> Connection c -> IO ()
+reader :: RpcWire -> Connection -> IO ()
 reader wire connection = forever $ do
   decoded <- decodeCodex <$> receive wire
   message <- either (const (fail "Invalid Codex JSON-RPC message")) pure decoded

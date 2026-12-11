@@ -16,7 +16,7 @@ codex-mcp schema list --experimental
 codex-mcp schema list --schema-dir ./schemas
 ```
 
-`status` discovers and connects to the daemon, verifies its running version, and reports the socket and schema generator. `schema list` shows the discovered tools and their exposure status. Use `--schema-dir` to inspect an exported bundle offline.
+`status` discovers and connects to the daemon, verifies its running version, and reports the socket and schema generator. `schema list` shows every discovered method with an `executable`, `excluded`, or `unsupported` status. An unsupported entry includes the compilation error. Use `--schema-dir` to inspect an exported bundle offline.
 
 Use `--codex PATH` for the discovery CLI, `--managed-codex PATH` for the schema generator, and `--codex-socket PATH` for the **daemon** socket. On `serve http`, `--socket PATH` selects the **MCP HTTP** listener. `--experimental` enables experimental capabilities in the daemon handshake and schema. `--rpc-timeout SECONDS` controls how long an MCP call waits for a daemon response.
 
@@ -92,7 +92,9 @@ The default policy exposes common thread, goal, and turn methods. Repeat `--allo
 codex-mcp serve stdio --allow thread/list --allow thread/goal/get
 ```
 
-The bridge checks the policy both when listing and when calling tools. Direct shell, filesystem, configuration, account administration, and approval RPCs are outside the eligible set. Thread and turn creation use the daemon's existing execution settings. The bridge rejects per-call overrides for permissions, sandbox, workspace roots, provider, and other execution-context fields. Turn tools accept text input. Published tool schemas combine the upstream rules and the restrictions with `allOf`. Dispatch accepts an authorized request tied to the active registry, including the exact method and parameters that passed validation.
+The bridge applies the fixed method policy before compiling tool schemas. The executable registry contains only selected methods. The `schema list` command reports excluded methods without compiling their parameter schemas. An unsupported selected method prevents the bridge from activating that catalog. Direct shell, filesystem, configuration, account administration, and approval RPCs are outside the eligible set.
+
+Thread and turn creation use the daemon's existing execution settings. The bridge rejects per-call overrides for permissions, sandbox, workspace roots, provider, and other execution-context fields. Turn tools accept text input. Published schemas use `allOf` to preserve both upstream and policy constraints. The bridge validates each call against the registry paired with its verified connection and sends the exact method and parameters captured in the authorized request.
 
 1. Find a thread ID with `codex_thread_list`. Use `codex_thread_start` to create a thread or `codex_thread_resume` to load an existing one.
 2. Read a goal with `codex_thread_goal_get`. For a user-authorized change, call `codex_thread_goal_set` with the origin specified by the current schema. Codex 0.174.0 uses `origin: "user"`.
@@ -109,9 +111,9 @@ The bridge admits up to 32 pending daemon calls per connection and bounds the se
 
 ## Protocol scope and verification
 
-The compiler supports a Draft 7 profile for Codex bundles. It handles boolean schemas, JSON types, literals, enumeration, `allOf`, `anyOf`, `oneOf`, `not`, object properties, homogeneous array items, and numeric and size bounds. Bundle-local JSON Pointers support recursive and relative cross-file references. The compiler closes reachable references before publishing the catalog and rejects unsupported constraints and scope-changing keywords. Draft 7 reference siblings are ignored and formats are annotations. The same schema representation drives rendering, kind inference, and validation. Validation reports resource exhaustion separately from a constraint violation.
+The compiler supports a Draft 7 profile for Codex bundles. It handles boolean schemas, JSON types, literals, enumeration, `allOf`, `anyOf`, `oneOf`, `not`, object properties, homogeneous array items, and numeric and size bounds. Bundle-local JSON Pointers support recursive and relative cross-file references. The compiler closes reachable references for selected tools and rejects unsupported constraints and scope-changing keywords. Draft 7 reference siblings are ignored and formats are annotations. Request IDs support a plain integer or number schema, including the Codex union with strings. The same schema representation drives rendering and validation. Validation reports resource exhaustion separately from a constraint violation.
 
-Calls with no parameters use an empty object. Required parameters that the compiler can prove are objects pass through directly. Other required parameters and all optional parameters use the `params` field. An omitted field remains distinct from an explicit null.
+Calls with no parameters use an empty object. Required parameters pass through directly when the root schema explicitly declares `type: "object"`, including through a short reference chain. Other required parameters and all optional parameters use the `params` field. An omitted field remains distinct from an explicit null.
 
 The MCP SDK supplies transports and JSON-RPC message types. Warp serves the WAI application on TCP or a pre-bound Unix socket, and `wai-extra` enforces the body limit. A nonblocking STM admission check caps active HTTP requests. The reviewed `json-rpc` runtime exposes disconnects without tracking whether the writer claimed a request, so the bridge tracks that transition in STM. `network-uri` resolves bundle-relative URIs. The reviewed JSON Pointer and schema packages have incompatible dependency bounds or target other schema drafts. [WAI request size limit](https://hackage.haskell.org/package/wai-extra/docs/Network-Wai-Middleware-RequestSizeLimit.html) · [JSON-RPC](https://hackage.haskell.org/package/json-rpc) · [JSON Pointer](https://hackage.haskell.org/package/json-pointer-aeson) · [Draft 4 validator](https://hackage.haskell.org/package/hjsonschema) · [2020-12 validator](https://hackage.haskell.org/package/jsonschema)
 

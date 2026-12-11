@@ -12,10 +12,17 @@ common settings
   build-depends: base >=4.18 && <5, aeson >=2.2 && <3, bytestring, text
 
 library
+  default-language: GHC2021
+  build-depends: bridge-internal
+  reexported-modules: Bridge, Config, Daemon, Mcp, Schema, SchemaDocument, ToolPolicy
+
+-- The executable uses the public library. The test suite also exercises the
+-- private RPC runtime with a simulated wire.
+library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, SchemaDocument, ToolPolicy, Transport
-  other-modules: Paths_codex_mcp, McpHttp
+  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, SchemaDocument, ToolPolicy
+  other-modules: Paths_codex_mcp, McpHttp, Transport
   autogen-modules: Paths_codex_mcp
   build-depends:
     async, containers, crypton >=2 && <3, directory, filepath, http-types,
@@ -36,4 +43,4 @@ test-suite bridge-tests
   hs-source-dirs: test
   main-is: Main.hs
   ghc-options: -threaded
-  build-depends: codex-mcp, async, containers, stm, mcp-server, tasty, tasty-hunit, tasty-quickcheck
+  build-depends: bridge-internal, async, containers, stm, mcp-server, tasty, tasty-hunit, tasty-quickcheck
