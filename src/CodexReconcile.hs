@@ -7,12 +7,12 @@ import Control.Concurrent.STM
 import Control.Monad (forM_, when)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
-import Data.Aeson.Types (Parser, parseMaybe)
+import Data.Aeson.Types (parseMaybe)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Time.Clock (getCurrentTime)
-import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Time.Clock.POSIX (getPOSIXTime, posixSecondsToUTCTime)
 import Rpc (Connection, Outcome (..), dispatch)
 import Schema
 
@@ -23,9 +23,9 @@ withReconciliation :: Connection -> Registry -> Ingress -> STM () -> ((Signal ->
 withReconciliation connection registry publish dropped action = do
   jobs <- newTVarIO (Map.empty :: Map.Map Text Int)
   reading <- newTVarIO Nothing
-  since <- floor <$> getPOSIXTime
+  since <- posixSecondsToUTCTime . fromInteger . floor <$> getPOSIXTime
   withAsync (bootstrap jobs reading) $ \initial ->
-    withAsync (loop jobs since Map.empty) $ \worker -> do
+    withAsync (loop jobs since) $ \worker -> do
       link initial
       link worker
       action $ \signal -> case signal of
@@ -58,38 +58,21 @@ withReconciliation connection registry publish dropped action = do
           latest <- stateTVar reading (, Nothing)
           when (latest == Just (thread, False)) $
             forM_ (status >>= statusSignal thread) $ \signal -> case signal of
-              Flags _ _ True -> publish now signal >> scheduleJob jobs thread 1
+              Flags _ _ True -> publish now now signal >> scheduleJob jobs thread 1
               _ -> pure ()
-    loop jobs since watched = do
+    loop jobs since = do
       (thread, retries) <- atomically $ do
         queue <- readTVar jobs
         case Map.maxViewWithKey queue of
           Nothing -> retry
           Just (entry, rest) -> writeTVar jobs rest >> pure entry
       value <- invoke "codex_thread_turns_list" ["threadId" .= thread, "limit" .= (4 :: Int)]
-      let turns = fromMaybe [] (value >>= parseMaybe (withObject "turn history" (.: "data")))
-          previous = Map.findWithDefault [] thread watched
-          facts = [(idValue, signal, recent fields) | record@(Object fields) <- turns,
-                    Just signal@(Turn _ idValue _) <- [historyTurn thread record]]
-          active = [ident | (ident, Turn _ _ "inProgress", _) <- facts]
-          finished = [signal | (ident, signal@(Turn _ _ status), timestampIsRecent) <- facts,
-              status /= "inProgress", ident `elem` previous || timestampIsRecent]
-          recent fields = fromMaybe False $ parseMaybe (\o -> do
-            stamp <- o .:? "completedAt" :: Parser (Maybe Integer)
-            pure (maybe False (>= since) stamp)) fields
-          watchLimit = not (null active) && Map.size watched >= 128 && Map.notMember thread watched
-          updated
-            | null active = if null finished && retries > 1 then watched else Map.delete thread watched
-            | watchLimit = watched
-            | otherwise = Map.insert thread active watched
       now <- getCurrentTime
-      atomically $ do
-        when watchLimit dropped
-        forM_ facts $ \(_, signal, _) -> case signal of
-          Turn _ _ "inProgress" -> publish now signal
-          _ -> pure ()
-        mapM_ (publish now) finished
-      when (null finished && retries > 1) $ do
+      let turns = fromMaybe [] (value >>= parseMaybe (withObject "turn history" (.: "data")))
+          facts = mapMaybe (historyTurn since now thread) turns
+          finished = any (\(_, signal) -> case signal of Turn _ _ status -> status /= "inProgress"; _ -> False) facts
+      atomically (mapM_ (uncurry (publish now)) facts)
+      when (not finished && retries > 1) $ do
         threadDelay 250000
         atomically (scheduleJob jobs thread (retries - 1))
-      loop jobs since updated
+      loop jobs since

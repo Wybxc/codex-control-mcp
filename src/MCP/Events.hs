@@ -1,7 +1,7 @@
 {-# LANGUAGE DeriveAnyClass #-}
 module MCP.Events
   ( Events, withEvents, capture, feature, diagnostics, enqueueLatest
-  , reduce, Episode, emptyEpisode
+  , reduce, Episode, emptyEpisode, rememberSeen
   ) where
 
 import CodexEvents
@@ -44,11 +44,11 @@ data State = State
   { format :: !Int, subscriptions :: !(Map.Map Text Subscription) }
   deriving (Eq, Generic, FromJSON, ToJSON)
 
-data Queued = Queued !Integer !UTCTime !Observation
+data Queued = Queued !Integer !UTCTime !UTCTime !Observation
 
 data Counters = Counters
   { retired :: !Int, expired :: !Int, limited :: !Int
-  , busyDrops :: !Int, failed :: !Int, reconcileDrops :: !Int
+  , busyReplaced :: !Int, failed :: !Int, reconcileDrops :: !Int
   }
 
 data Events = Events
@@ -57,7 +57,8 @@ data Events = Events
   , current :: !(TVar (Maybe (Integer, Map.Map EventType Support))), generation :: !(TVar Integer)
   , upstream :: !(TVar (Set.Set EventType))
   , queue :: !(TBQueue Queued), losses :: !(TVar Int)
-  , fanout :: !(TVar [(Queued, Text)]), busy :: !(TVar (Set.Set Text)), rate :: !(TVar (Map.Map Text UTCTime))
+  , fanout :: !(TVar [(Queued, Text)]), busy :: !(TVar (Set.Set Text))
+  , deferred :: !(TVar (Map.Map Text Queued)), rate :: !(TVar (Map.Map Text UTCTime))
   , counters :: !(TVar Counters), observed :: !(TVar (Set.Set EventType)), currentOwner :: !Owner
   , checks :: !(TVar (Map.Map (Text, Text, Text) UTCTime))
   , transport :: !Post
@@ -72,7 +73,7 @@ withEvents directory ownerId post use = withStore directory (State 1 Map.empty) 
   when (initial /= restored) (writeStore path initial >>= either throwIO pure)
   events <- Events path <$> newMVar initial <*> newTVarIO initial <*> newMVar Map.empty
     <*> newTVarIO Nothing <*> newTVarIO 0 <*> newTVarIO Set.empty <*> newTBQueueIO 256 <*> newTVarIO 0
-    <*> newTVarIO [] <*> newTVarIO Set.empty <*> newTVarIO Map.empty
+    <*> newTVarIO [] <*> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty
     <*> newTVarIO (Counters 0 0 0 0 0 0) <*> newTVarIO Set.empty <*> pure ownerId <*> newTVarIO Map.empty <*> pure post
   withAsync (expireSubscriptions events) $ \expiry ->
     withAsync (replicateConcurrently_ 4 (deliveryWorker events)) $ \workers -> do
@@ -97,7 +98,7 @@ capture events = Capture begin (count events (\c -> c {reconcileDrops = reconcil
       writeTVar (upstream events) (declared native)
       episode <- newTVar emptyEpisode
       seen <- newTVar Map.empty
-      let publish now signal = do
+      let publish observedAt occurred signal = do
             active <- isCurrent events ident
             when active $ do
               (next, values) <- reduce <$> readTVar episode <*> pure signal
@@ -111,14 +112,13 @@ capture events = Capture begin (count events (\c -> c {reconcileDrops = reconcil
                   memory <- readTVar seen
                   let duplicate = case Map.lookup (name, key) memory of
                         Just (recorded, previousFields) ->
-                          diffUTCTime now recorded < 3600 && (not changeable || previousFields == fields)
+                          diffUTCTime observedAt recorded < seenLifetime && (not changeable || previousFields == fields)
                         Nothing -> False
                   unless duplicate $ do
                     -- Native observation dedup runs before fan-out and tracks no deliveries.
                     when (name /= NeedsAttention) $
-                      writeTVar seen (Map.insert (name, key) (now, fields)
-                        (if Map.size memory >= 2048 then Map.deleteMin memory else memory))
-                    enqueueLatest (queue events) (losses events) (Queued ident now value)
+                      writeTVar seen $! rememberSeen 2048 observedAt (name, key) fields memory
+                    enqueueLatest (queue events) (losses events) (Queued ident observedAt occurred value)
           finish = do
             active <- isCurrent events ident
             when active (writeTVar (current events) Nothing >> discardQueued)
@@ -126,7 +126,24 @@ capture events = Capture begin (count events (\c -> c {reconcileDrops = reconcil
     discardQueued = do
       old <- flushTBQueue (queue events)
       rest <- stateTVar (fanout events) (, [])
-      count events (\c -> c {retired = retired c + length old + length rest})
+      waiting <- stateTVar (deferred events) (, Map.empty)
+      count events (\c -> c {retired = retired c + length old + length rest + Map.size waiting})
+
+seenLifetime :: NominalDiffTime
+seenLifetime = 3600
+
+rememberSeen :: Ord k => Int -> UTCTime -> k -> a -> Map.Map k (UTCTime, a) -> Map.Map k (UTCTime, a)
+rememberSeen capacity now key value entries = Map.insert key (now, value) retained
+  where
+    retained
+      | Map.member key entries || Map.size entries < capacity = entries
+      | otherwise =
+          let fresh = Map.filter ((< seenLifetime) . diffUTCTime now . fst) entries
+          in if Map.size fresh < capacity then fresh else
+            maybe fresh (\(_, oldestKey) -> Map.delete oldestKey fresh)
+              (Map.foldlWithKey' oldest Nothing fresh)
+    oldest prior@(Just (earlier, _)) _ (time, _) | earlier <= time = prior
+    oldest _ entryKey (time, _) = Just (time, entryKey)
 
 isCurrent :: Events -> Integer -> STM Bool
 isCurrent events ident = maybe False ((== ident) . fst) <$> readTVar (current events)
@@ -152,9 +169,9 @@ diagnostics events = atomically $ do
     , "Observed: " <> names seenEvents
     , report "Subscriptions paused for schema availability" (Map.size (Map.filter (not . subscriptionSupported available) active))
     , report "Event queue overflows since start" drops
-    , report "Queued observations or fan-out entries discarded on connection change" (retired stats)
+    , report "Queued or pending event work discarded on connection change" (retired stats)
     , report "Expired event work" (expired stats), report "Progress rate limits" (limited stats)
-    , report "Busy subscription skips" (busyDrops stats), report "Failed deliveries" (failed stats)
+    , report "Busy subscription pending replacements" (busyReplaced stats), report "Failed deliveries" (failed stats)
     , report "Reconciliation capacity drops or truncated bootstrap pages" (reconcileDrops stats)]
 
 modifyState :: Events -> (State -> (State, a)) -> IO a
@@ -164,7 +181,12 @@ modifyState events change = do
     if old == new then pure (old, (Right (), result)) else do
       synced <- writeStore (file events) new
       -- The rename took effect even if the following directory sync failed.
-      atomically (writeTVar (live events) new)
+      atomically $ do
+        writeTVar (live events) new
+        let active = subscriptions new
+        modifyTVar' (deferred events) (`Map.intersection` active)
+        modifyTVar' (rate events) (`Map.intersection` active)
+        modifyTVar' (fanout events) (filter ((`Map.member` active) . snd))
       pure (new, (synced, result))
   either throwIO (const (pure result)) synced
 
@@ -363,9 +385,8 @@ expireSubscriptions events = forever $ do
     hPutStrLn stderr "codex-mcp: could not persist expired subscription cleanup"
   threadDelay 60000000
 
--- Four workers share one FIFO and at most one observation's fan-out. A
--- subscription holds one slot through its retries. While it is busy, later
--- matching observations remain available to other subscriptions.
+-- Four workers share the FIFO. A busy subscription keeps one newer
+-- observation, returned to the end of the current fan-out on release.
 deliveryWorker :: Events -> IO ()
 deliveryWorker events = forever $ do
   atomically (queueReady events)
@@ -373,8 +394,15 @@ deliveryWorker events = forever $ do
   bracket (atomically (takeWork events now)) release $ \work ->
     forM_ work $ \(queued, sid) -> attempt events queued sid 0
   where
-    release work = forM_ work $ \(_, sid) ->
-      atomically (modifyTVar' (busy events) (Set.delete sid))
+    release work = forM_ work $ \(_, sid) -> atomically $ do
+      modifyTVar' (busy events) (Set.delete sid)
+      waiting <- stateTVar (deferred events) (\values -> (Map.lookup sid values, Map.delete sid values))
+      forM_ waiting $ \entry -> do
+        entries <- readTVar (fanout events)
+        -- A matching entry already in fan-out was taken from a later observation.
+        if any ((== sid) . snd) entries
+          then count events (\c -> c {busyReplaced = busyReplaced c + 1})
+          else writeTVar (fanout events) (entries ++ [(entry, sid)])
 
 queueReady :: Events -> STM ()
 queueReady events =
@@ -387,11 +415,11 @@ takeWork events now = do
   case entries of
     [] -> do
       next <- tryReadTBQueue (queue events)
-      forM_ next $ \entry@(Queued epoch occurred value) -> do
+      forM_ next $ \entry@(Queued epoch observedAt occurred value) -> do
         same <- isCurrent events epoch
         let (name, _) = eventKey value
         if not same then count events (\c -> c {retired = retired c + 1})
-        else if diffUTCTime now occurred >= maxEventAge then count events (\c -> c {expired = expired c + 1})
+        else if diffUTCTime now observedAt >= maxEventAge then count events (\c -> c {expired = expired c + 1})
         else do
           available <- catalog events
           subs <- subscriptions <$> readTVar (live events)
@@ -400,16 +428,18 @@ takeWork events now = do
                 && maybe False (`accepts` value) (parseMaybe (filterFor name) (arguments (identity sub)))
           writeTVar (fanout events) [(entry, sid) | (sid, sub) <- Map.toList subs, matching sub]
       pure Nothing
-    (entry@(Queued _ occurred value), sid) : rest -> do
+    (entry@(Queued _ observedAt _ value), sid) : rest -> do
       writeTVar (fanout events) rest
       active <- readTVar (busy events)
       rates <- Map.filter ((< 10) . diffUTCTime now) <$> readTVar (rate events)
       let (name, _) = eventKey value
           progress = name `elem` [Progress, NativeItemStarted]
-      if diffUTCTime now occurred >= maxEventAge then
+      if diffUTCTime now observedAt >= maxEventAge then
         count events (\c -> c {expired = expired c + 1}) >> pure Nothing
-      else if Set.member sid active then
-        count events (\c -> c {busyDrops = busyDrops c + 1}) >> pure Nothing
+      else if Set.member sid active then do
+        replaced <- stateTVar (deferred events) (\values -> (Map.member sid values, Map.insert sid entry values))
+        when replaced (count events (\c -> c {busyReplaced = busyReplaced c + 1}))
+        pure Nothing
       else if progress && Map.member sid rates then
         count events (\c -> c {limited = limited c + 1}) >> pure Nothing
       else do
@@ -422,7 +452,7 @@ takeWork events now = do
 data Attempt = Sent | Retry | Failed | Skipped
 
 attempt :: Events -> Queued -> Text -> Int -> IO ()
-attempt events queued@(Queued epoch occurred value) sid n = do
+attempt events queued@(Queued epoch observedAt occurred value) sid n = do
   outcome <- withSubscription events sid deliver `catch` \(_ :: IOException) -> pure Failed
   case outcome of
     Retry | n < 2 -> threadDelay (250000 * (2 ^ n)) >> attempt events queued sid (n + 1)
@@ -444,7 +474,7 @@ attempt events queued@(Queued epoch occurred value) sid n = do
         validGeneration <- isCurrent events epoch
         available <- catalog events
         snapshot <- readTVar (live events)
-        if diffUTCTime now occurred >= maxEventAge then
+        if diffUTCTime now observedAt >= maxEventAge then
           count events (\c -> c {expired = expired c + 1}) >> pure Nothing
         else if not validGeneration then
           count events (\c -> c {retired = retired c + 1}) >> pure Nothing
