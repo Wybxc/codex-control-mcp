@@ -60,6 +60,8 @@ handlers settings duration bridge = MCP.noHandlers { MCP.tools = Just (list, cal
       result <- Bridge.callTool duration bridge name arguments
       pure $ case result of
         Left Bridge.Unavailable -> succeeded (MCP.toolError "Codex is disconnected. This request was not sent.")
+        Left (Bridge.ObservationCapacity thread) -> succeeded (failureResult (Just thread)
+          "The active observation capacity is full. This turn was not submitted." [])
         Left (Bridge.UnexpectedReply thread message) -> succeeded (failureResult thread message [])
         Left (Bridge.AdmissionFailed (UnknownTool unknown)) -> Left (MCP.UnknownTool unknown)
         Left (Bridge.AdmissionFailed (IncompatibleControl message)) -> succeeded (MCP.toolError message)

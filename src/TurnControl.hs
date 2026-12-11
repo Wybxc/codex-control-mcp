@@ -4,13 +4,15 @@ module TurnControl
   ) where
 
 import Config (Duration)
+import Control.Applicative ((<|>))
 import Control.Concurrent.STM
+import Control.Exception (finally)
 import Control.Monad (unless, when)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.List (find)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import MCP.Server.JsonRpc (errorCode, errorMessage)
@@ -97,124 +99,194 @@ parseBudget key fallback fields = do
 
 type Live = (Connection, Registry)
 
--- The deadline covers observation, reconnect and bounded history reads. An
--- async cancellation only withdraws bridge RPCs and STM waits.
-waitForTurn :: Duration -> STM (Maybe Live) -> Maybe Live -> TurnKey -> WaitBudget -> IO Value
-waitForTurn duration current initial key@(TurnKey thread target) (WaitBudget millis)
-  | millis == 0 = atomically $ do
-      view <- activeView
-      pure (renderTurn key (fromMaybe (if known view then Snapshot else ObservationLost) (view >>= observationReady))
-        view (if known view then Nothing else Just "No cached observation. Use a positive timeoutMs to try native history."))
-  | otherwise = do
-      result <- timeout (millis * 1000) (maybe reconnect (uncurry observe) initial)
+data WaitStep = Delivered Value | Reconnect
+
+-- The ACK and any observations retained while waiting are execution facts.
+-- A closed generation loses its live signals, even when those facts survive.
+waitForTurn :: Duration -> STM (Maybe Live) -> Maybe Live -> Maybe TurnView -> TurnKey -> WaitBudget -> IO Value
+waitForTurn duration current initial acknowledged key (WaitBudget millis) = do
+  retained <- newTVarIO acknowledged
+  lastDiagnostic <- newTVarIO Nothing
+  if millis == 0 || (acknowledged >>= observationReady) == Just FinishedWaiting
+    then atomically $ do
+      live <- maybe current (pure . Just) initial
+      value <- snapshot retained live
+      pure (renderSnapshot value)
+    else do
+      result <- timeout (millis * 1000) (maybe (reconnect retained lastDiagnostic) (observe retained lastDiagnostic) initial)
       case result of
         Just value -> pure value
         Nothing -> atomically $ do
-          view <- activeView
-          let outcome = fromMaybe (if known view then WaitTimedOut else ObservationLost) (view >>= observationReady)
-              diagnostic = case outcome of
-                WaitTimedOut -> Just "The turn may still be running. Wait again or open it in Codex."
-                ObservationLost -> Just "No current event or matching native history within the observation budget."
-                _ -> Nothing
-          pure (renderTurn key outcome view diagnostic)
+          live <- current
+          (observation, view) <- snapshot retained live
+          detail <- readTVar lastDiagnostic
+          let ready = view >>= observationReady
+              (outcome, explanation) = case (observation, ready) of
+                (_, Just FinishedWaiting) -> (FinishedWaiting, Nothing)
+                (Observing, Just NeedsAttention) -> (NeedsAttention, Nothing)
+                (Observing, _) | maybe False needsAnswer view ->
+                  (WaitTimedOut, Just "Codex finished, and a final answer was not observed within the wait budget.")
+                (Observing, _) -> (WaitTimedOut, Just "The turn may still be running. Wait again or open it in Codex.")
+                _ -> (ObservationLost, detail <|> Just "The live observation or matching native history is unavailable.")
+          pure (renderTurn key outcome observation view explanation)
   where
-    known = maybe False hasStatus
-    activeView = do
-      live <- current
+    TurnKey thread target = key
+    stronger previous next = case (previous, next) of
+      (Just prior, Just now)
+        | isFinished prior && not (isFinished now) -> previous
+        | hasAnswer prior && not (hasAnswer now) -> previous
+        | hasRealtimeAnswer prior && not (hasRealtimeAnswer now) -> previous
+        | isFinished prior && not (needsAnswer prior) && needsAnswer now -> previous
+        | hasStatus prior && not (hasStatus now) -> previous
+      _ -> next <|> previous
+
+    snapshot retained live = do
+      previous <- readTVar retained
       case live of
-        Just (connection, _) -> readTurn (turnObserver connection) key
-        Nothing -> pure Nothing
-    reconnect = do
+        Just (connection, _) -> do
+          view <- readTurn (turnObserver connection) key
+          open <- connectionOpen connection
+          let currentObservation = open && maybe False (\v -> hasStatus v || nativeEventsSeen v) view
+          pure (if currentObservation then Observing else Lost, stronger previous view)
+        Nothing -> pure (Lost, previous)
+
+    renderSnapshot (observation, view) =
+      let ready = view >>= observationReady
+          outcome = case (observation, ready) of
+            (_, Just FinishedWaiting) -> FinishedWaiting
+            (Observing, _) -> fromMaybe Snapshot ready
+            (Lost, _) -> ObservationLost
+          message = if observation == Lost
+            then Just "Live observation is unavailable. A positive timeoutMs can look for native history."
+            else Nothing
+      in renderTurn key outcome observation view message
+
+    reconnect retained diagnostic = do
       live <- atomically (current >>= maybe retry pure)
-      uncurry observe live
-    observe connection registry = do
+      observe retained diagnostic live
+
+    observe retained diagnostic (connection, registry) = do
       let observer = turnObserver connection
-          snapshot = readTurn observer key
-          closed = connectionOpen connection >>= check . not
-          ready = do
-            view <- snapshot >>= maybe retry pure
-            status <- maybe retry pure (observationReady view)
-            pure (status, view)
-          lost = renderTurn key ObservationLost Nothing . Just
-          finish (status, view)
-            | needsHistory view = do
-                result <- fetchHistory duration connection registry thread target
-                case result of
-                  Found turn -> atomically (rememberTurn observer thread turn) >> renderCurrent status Nothing
-                  NoHistory reason -> renderCurrent status (Just reason)
-                  TryHistoryAgain -> renderCurrent status (Just "Codex completed the turn without a recoverable final message.")
-            | otherwise = pure (renderTurn key status (Just view) Nothing)
-          renderCurrent status message =
-            atomically ((\view -> renderTurn key status view message) <$> snapshot)
-          nativeOnly = do
-            result <- atomically $ (Just <$> ready) `orElse` (Nothing <$ closed)
-            maybe reconnect finish result
-          observeFor delay continue = do
-            timer <- registerDelay delay
-            atomically ((finish <$> ready) `orElse` (reconnect <$ closed)
-                     `orElse` (continue <$ (readTVar timer >>= check))) >>= id
-          liveEvents = observeFor 4000000 poll
-          poll = do
+          latest = readTurn observer key
+          preserve = atomically $ do
+            view <- latest
+            modifyTVar' retained (\previous -> stronger previous view)
+          disconnected = connectionOpen connection >>= check . not
+          report status view = do
             open <- atomically (connectionOpen connection)
-            if not open then reconnect else do
-              result <- fetchHistory duration connection registry thread target
+            let observation = if open then Observing else Lost
+            let outcome = if not open && status == NeedsAttention then ObservationLost else status
+            pure (Delivered (renderTurn key outcome observation (Just view) Nothing))
+          ready = do
+            view <- latest >>= maybe retry pure
+            outcome <- maybe retry pure (observationReady view)
+            pure (report outcome view)
+          awaitNative = atomically (ready `orElse` (pure Reconnect <$ disconnected)) >>= id
+          awaitOr delay continuation = do
+            timer <- registerDelay delay
+            atomically (ready `orElse` (pure Reconnect <$ disconnected)
+                        `orElse` (continuation <$ (readTVar timer >>= check))) >>= id
+          lost explanation = do
+            (_, view) <- atomically (snapshot retained (Just (connection, registry)))
+            pure (Delivered (renderTurn key ObservationLost Lost view (Just explanation)))
+          savedHistory sweep = do
+            open <- atomically (connectionOpen connection)
+            if not open then pure Reconnect else do
+              result <- fetchHistory duration connection registry thread target sweep
               case result of
-                NoHistory reason -> do
-                  view <- atomically snapshot
-                  if known view then nativeOnly else pure (lost reason)
-                Found turn -> atomically (rememberTurn observer thread turn) >> later
-                TryHistoryAgain -> later
-          later = observeFor 1250000 $ do
-            view <- atomically snapshot
-            if maybe False nativeEventsSeen view then liveEvents else poll
-      before <- atomically $ do
-        previous <- snapshot
-        watchTurn observer key
-        pure previous
-      case before of
-        Just view | Just status <- observationReady view -> finish (status, view)
-        Just view | nativeEventsSeen view -> liveEvents
-        Just view | hasStatus view -> later
-        _ -> poll
+                Found turn -> do
+                  atomically (mergeSnapshot observer key turn)
+                  view <- atomically latest
+                  if maybe False needsAnswer view then awaitNative else again
+                HistoryUnavailable why -> do
+                  atomically (writeTVar diagnostic (Just why))
+                  view <- atomically latest
+                  if maybe False hasStatus view then awaitNative else lost why
+                SearchMiss why -> do
+                  atomically (writeTVar diagnostic (Just why))
+                  view <- atomically latest
+                  previous <- readTVarIO retained
+                  if maybe False nativeEventsSeen view then awaitNative
+                  else if sweep == RecentPages && not (maybe False hasStatus (stronger previous view))
+                    then lost why
+                    else again
+                HorizonExceeded why -> do
+                  atomically (writeTVar diagnostic (Just why))
+                  view <- atomically latest
+                  if maybe False nativeEventsSeen view then awaitNative else lost why
+                TryHistoryAgain -> again
+          again = do
+            view <- atomically latest
+            let pause = if maybe False nativeEventsSeen view then 4000000 else 1250000
+            awaitOr pause (savedHistory FirstPage)
+          run = do
+            view <- atomically latest
+            case view of
+              Just prior | Just result <- observationReady prior -> report result prior
+                         | needsAnswer prior -> awaitOr 200000 (savedHistory RecentPages)
+                         | nativeEventsSeen prior -> awaitOr 4000000 (savedHistory RecentPages)
+                         | hasStatus prior -> awaitOr 1250000 (savedHistory RecentPages)
+              _ -> savedHistory RecentPages
+      before <- atomically latest
+      result <- case before of
+        Just view | observationReady view == Just FinishedWaiting -> Just <$> report FinishedWaiting view
+        _ -> watchTurn observer key (run `finally` preserve)
+      case result of
+        Just (Delivered value) -> pure value
+        Just Reconnect -> reconnect retained diagnostic
+        Nothing -> do
+          (observation, view) <- atomically (snapshot retained (Just (connection, registry)))
+          pure (renderTurn key CapacityReached observation view
+            (Just "The bridge's active observation capacity is full. Wait again after an active observation ends."))
 
-data History = Found NativeTurn | NoHistory Text | TryHistoryAgain
+data Sweep = RecentPages | FirstPage deriving (Eq)
+data History = Found NativeTurn | HistoryUnavailable Text | SearchMiss Text | HorizonExceeded Text | TryHistoryAgain
 
--- Use the compiled native request schemas, including older wrapped parameter
--- shapes. Older backends may need thread/read with includeTurns.
-fetchHistory :: Duration -> Connection -> Registry -> ThreadId -> TurnId -> IO History
-fetchHistory duration connection registry thread target = pages 3 Nothing
+-- A wait searches at most three recent pages on a connection. Later checks
+-- revisit only the newest page, where an ongoing turn can newly persist.
+fetchHistory :: Duration -> Connection -> Registry -> ThreadId -> TurnId -> Sweep -> IO History
+fetchHistory duration connection registry thread target sweep = pages pageBudget Nothing
   where
+    pageBudget = case sweep of RecentPages -> 3; FirstPage -> 1
     pages :: Int -> Maybe Text -> IO History
-    pages 0 _ = pure TryHistoryAgain
     pages left cursor = do
       outcome <- invoke "codex_thread_turns_list" $
         ["limit" .= (16 :: Int), "itemsView" .= String "full", "sortDirection" .= String "desc"]
         ++ ["cursor" .= token | Just token <- [cursor]]
       case outcome of
         Just (Responded value) -> case parseMaybe decodePage value of
-          Just (turns, next) | Just turn <- find wanted turns -> pure (Found turn)
-                            | Just token <- next, next /= cursor -> pages (left - 1) (Just token)
+          Just (turns, next)
+            | Just turn <- find wanted turns -> pure (Found turn)
+            | Just token <- next, sweep == RecentPages ->
+                if left > 1 && next /= cursor
+                  then pages (left - 1) (Just token)
+                  else pure (HorizonExceeded "The recent history search stopped after at most 48 turns or an unchanged cursor. Use codex_thread_turns_list to page further.")
+            | otherwise -> pure missing
           _ -> pure TryHistoryAgain
         Just (Rejected err) | ephemeral err -> pure ephemeralHistory
                             | errorCode err `elem` [-32601, -32600] -> legacy
         Nothing -> legacy
         _ -> pure TryHistoryAgain
-    legacy = do
-      outcome <- invoke "codex_thread_read" ["includeTurns" .= True]
-      pure $ case outcome of
-        Just (Responded value) -> maybe TryHistoryAgain Found (find wanted =<< parseMaybe decodeThread value)
-        Just (Rejected err) | ephemeral err -> ephemeralHistory
-        Just (Rejected err) | errorCode err `elem` [-32601, -32600] ->
-          NoHistory "Native history for this thread is unavailable. Open the thread in an official Codex client."
-        Nothing -> NoHistory "The matching Codex schema offers no compatible turn history control."
-        _ -> TryHistoryAgain
+    legacy | sweep == FirstPage = pure (HistoryUnavailable "A repeated check requires live events or native turn pagination.")
+           | otherwise = do
+            outcome <- invoke "codex_thread_read" ["includeTurns" .= True]
+            pure $ case outcome of
+              Just (Responded value) -> maybe missing Found (find wanted =<< parseMaybe decodeThread value)
+              Just (Rejected err) | ephemeral err -> ephemeralHistory
+              Just (Rejected err) | errorCode err `elem` [-32601, -32600] ->
+                HistoryUnavailable "Native history for this thread is unavailable. Open the thread in an official Codex client."
+              Nothing -> HistoryUnavailable "The matching Codex schema offers no compatible turn history control."
+              _ -> TryHistoryAgain
     wanted = (== target) . nativeTurnId
+    missing = SearchMiss "No matching turn was found in the recent native history. Use codex_thread_turns_list to inspect stored turns."
     decodePage :: Value -> Parser ([NativeTurn], Maybe Text)
-    decodePage = withObject "ThreadTurnsListResponse" $ \o -> (,) <$> o .: "data" <*> o .:? "nextCursor"
+    decodePage = withObject "ThreadTurnsListResponse" $ \o ->
+      (,) <$> (mapMaybe (parseMaybe parseJSON) <$> o .: "data") <*> o .:? "nextCursor"
     decodeThread :: Value -> Parser [NativeTurn]
-    decodeThread = withObject "ThreadReadResponse" $ \o -> o .: "thread" >>= withObject "Thread" (.: "turns")
+    decodeThread = withObject "ThreadReadResponse" $ \o -> o .: "thread" >>= withObject "Thread" (\fields ->
+      mapMaybe (parseMaybe parseJSON) <$> fields .: "turns")
     invoke name fields = traverse (dispatch (min duration 2) connection) $ do
       tool <- lookupTool name registry
       either (const Nothing) Just (admitObject tool (KM.fromList ("threadId" .= thread : fields)))
     ephemeral err = errorCode err == -32600 && "ephemeral" `T.isInfixOf` T.toCaseFold (errorMessage err)
-    ephemeralHistory = NoHistory "Ephemeral turns cannot be recovered from Codex history. Their result requires the original bridge connection and cached native events."
+    ephemeralHistory = HistoryUnavailable "Ephemeral turns cannot be recovered from Codex history. Their result requires the original bridge connection and cached native events."

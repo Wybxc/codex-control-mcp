@@ -53,7 +53,11 @@ bridgeSnapshot (Bridge state) = atomically $ do
   where
     summary (Catalog _ actual compilation) = (actual, compilation)
 
-data BridgeError = Unavailable | AdmissionFailed CallError | UnexpectedReply (Maybe ThreadId) Text
+data BridgeError
+  = Unavailable
+  | AdmissionFailed CallError
+  | ObservationCapacity ThreadId
+  | UnexpectedReply (Maybe ThreadId) Text
   deriving (Show, Eq)
 
 data CallResult = CallResult (Maybe ThreadId) (Outcome Value)
@@ -152,7 +156,7 @@ callTool duration (Bridge state) name arguments
       Left reason -> pure (Left (AdmissionFailed reason))
       Right (budget, key) -> do
         initial <- atomically currentConnection
-        Right . CallResult Nothing . Responded <$> Turn.waitForTurn duration currentConnection initial key budget
+        Right . CallResult Nothing . Responded <$> Turn.waitForTurn duration currentConnection initial Nothing key budget
   | otherwise = do
       current <- atomically (awaitReady state)
       case current of
@@ -173,23 +177,24 @@ callTool duration (Bridge state) name arguments
           native = dispatch duration connection
           observer = turnObserver connection
           submit budget thread request = do
-            outcome <- watchSubmission observer thread $ do
+            outcome <- watchSubmission observer thread $ \submission -> do
               result <- native request
-              traverseSubmission thread result
+              traverseSubmission thread submission result
             case outcome of
-              Left err -> pure (Left err)
-              Right (Left result) -> pure (Right (CallResult (Just thread) result))
-              Right (Right turn) -> let key = TurnKey thread (nativeTurnId turn) in
+              Nothing -> pure (Left (ObservationCapacity thread))
+              Just (Left err) -> pure (Left err)
+              Just (Right (Left result)) -> pure (Right (CallResult (Just thread) result))
+              Just (Right (Right (turn, acknowledged))) ->
+                let key = TurnKey thread (nativeTurnId turn) in
                 Right . CallResult Nothing . Responded <$>
-                  Turn.waitForTurn duration currentConnection (Just (connection, registry)) key budget
-          traverseSubmission thread result = case result of
+                  Turn.waitForTurn duration currentConnection (Just (connection, registry)) (Just acknowledged) key budget
+          traverseSubmission thread submission result = case result of
             Responded value -> case parseStartedTurn value of
               Nothing -> pure (Left (UnexpectedReply (Just thread)
                 "Codex acknowledged submission but returned an unrecognized turn. Inspect the thread before submitting again."))
               Just turn -> do
-                -- Preserve events received ahead of the acknowledgement.
-                atomically (rememberTurn observer thread turn)
-                pure (Right (Right turn))
+                acknowledged <- atomically (acknowledgeTurn submission turn)
+                pure (Right (Right (turn, acknowledged)))
             _ -> pure (Right (Left result))
           start tool = case Turn.parseStart tool arguments of
             Left reason -> pure (Left (AdmissionFailed reason))
