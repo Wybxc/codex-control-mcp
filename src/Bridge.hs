@@ -1,5 +1,5 @@
 module Bridge
-  ( Bridge, BridgeError (..), Outcome (..), FailureReason (..), withBridge, listTools, callTool, inspect
+  ( Bridge, BridgeError (..), CallResult (..), MethodAvailability (..), Outcome (..), FailureReason (..), withBridge, listTools, callTool, inspect
   , BridgeSnapshot (..), bridgeSnapshot
   , schemaReportFromDirectory, inspectSchema
   ) where
@@ -11,6 +11,7 @@ import Control.Exception (SomeAsyncException, SomeException, displayException, f
 import Control.Monad (forM_, unless, when)
 import Control.Retry (applyAndDelay, capDelay, defaultRetryStatus, exponentialBackoff)
 import Data.Aeson
+import qualified Data.Aeson.KeyMap as KM
 import Data.IORef
 import Data.List (find)
 import qualified Data.Map.Strict as Map
@@ -26,6 +27,8 @@ import Schema
 import SchemaDocument (loadDocuments)
 import ToolPolicy (controlMethods, toolNameFor)
 import Transport
+import qualified TurnControl as Turn
+import TurnObserver
 
 newtype Bridge = Bridge (TVar BridgeState)
 data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
@@ -35,18 +38,25 @@ data LiveConnection = LiveConnection Connection Catalog
 data BridgeSnapshot
   = StartingSnapshot
   | OfflineSnapshot (Maybe (Text, Compilation))
-  | OnlineSnapshot Text Compilation
+  | OnlineSnapshot Text Compilation (Map.Map Text MethodAvailability)
 
 bridgeSnapshot :: Bridge -> IO BridgeSnapshot
-bridgeSnapshot (Bridge state) = snapshot <$> readTVarIO state
+bridgeSnapshot (Bridge state) = atomically $ do
+  current <- readTVar state
+  case current of
+    Starting -> pure StartingSnapshot
+    Offline cache -> pure (OfflineSnapshot (summary <$> cache))
+    Online (LiveConnection connection catalog@(Catalog _ actual compilation)) -> do
+      open <- connectionOpen connection
+      if open then OnlineSnapshot actual compilation <$> methodAvailability connection
+              else pure (OfflineSnapshot (Just (summary catalog)))
   where
-    snapshot Starting = StartingSnapshot
-    snapshot (Offline cache) = OfflineSnapshot (summary <$> cache)
-    snapshot (Online (LiveConnection _ (Catalog _ actual compilation))) = OnlineSnapshot actual compilation
     summary (Catalog _ actual compilation) = (actual, compilation)
 
-data BridgeError = Unavailable | AdmissionFailed CallError
+data BridgeError = Unavailable | AdmissionFailed CallError | UnexpectedReply (Maybe ThreadId) Text
   deriving (Show, Eq)
+
+data CallResult = CallResult (Maybe ThreadId) (Outcome Value)
 
 withBridge :: Discovery -> IO () -> (Bridge -> IO a) -> IO a
 withBridge settings publishChanged run = do
@@ -136,24 +146,79 @@ listTools :: Bridge -> IO [ExecutableTool]
 listTools (Bridge state) =
   maybe [] (registryTools . registryOf) . cachedCatalog <$> readTVarIO state
 
-callTool :: Duration -> Bridge -> Text -> Object -> IO (Either BridgeError (Outcome Value))
-callTool duration (Bridge state) name arguments = do
-  current <- atomically (awaitReady state)
-  case current of
-    Online live -> invoke duration live name arguments
-    _ -> pure (Left Unavailable)
-
--- The only production path for ordinary requests uses the catalog paired
--- with this connection after its daemon handshake.
-invoke :: Duration -> LiveConnection -> Text -> Object -> IO (Either BridgeError (Outcome Value))
-invoke duration (LiveConnection connection catalog) name arguments =
-  case lookupTool name (registryOf catalog) of
-    Nothing -> pure (Left (AdmissionFailed unavailable))
-    Just tool -> case admit tool arguments of
+callTool :: Duration -> Bridge -> Text -> Object -> IO (Either BridgeError CallResult)
+callTool duration (Bridge state) name arguments
+  | name == Turn.waitName = case Turn.parseWait arguments of
       Left reason -> pure (Left (AdmissionFailed reason))
-      Right request -> Right <$> dispatch duration connection request
+      Right (budget, key) -> do
+        initial <- atomically currentConnection
+        Right . CallResult Nothing . Responded <$> Turn.waitForTurn duration currentConnection initial key budget
+  | otherwise = do
+      current <- atomically (awaitReady state)
+      case current of
+        Online live -> invoke live
+        _ -> pure (Left Unavailable)
   where
-    unavailable = case find ((== name) . toolNameFor) (Map.keys controlMethods) of
+    currentConnection = do
+      current <- readTVar state
+      case current of
+        Online (LiveConnection connection catalog) -> do
+          open <- connectionOpen connection
+          pure (if open then Just (connection, registryOf catalog) else Nothing)
+        _ -> pure Nothing
+
+    -- Compose only controls already admitted against this connection's catalog.
+    invoke (LiveConnection connection catalog) =
+      let registry = registryOf catalog
+          native = dispatch duration connection
+          observer = turnObserver connection
+          submit budget thread request = do
+            outcome <- watchSubmission observer thread $ do
+              result <- native request
+              traverseSubmission thread result
+            case outcome of
+              Left err -> pure (Left err)
+              Right (Left result) -> pure (Right (CallResult (Just thread) result))
+              Right (Right turn) -> let key = TurnKey thread (nativeTurnId turn) in
+                Right . CallResult Nothing . Responded <$>
+                  Turn.waitForTurn duration currentConnection (Just (connection, registry)) key budget
+          traverseSubmission thread result = case result of
+            Responded value -> case parseStartedTurn value of
+              Nothing -> pure (Left (UnexpectedReply (Just thread)
+                "Codex acknowledged submission but returned an unrecognized turn. Inspect the thread before submitting again."))
+              Just turn -> do
+                -- Preserve events received ahead of the acknowledgement.
+                atomically (rememberTurn observer thread turn)
+                pure (Right (Right turn))
+            _ -> pure (Right (Left result))
+          start tool = case Turn.parseStart tool arguments of
+            Left reason -> pure (Left (AdmissionFailed reason))
+            Right (budget, Turn.Existing thread request) -> submit budget thread request
+            Right (budget, Turn.NewThread fields) ->
+              case lookupTool "codex_thread_start" registry of
+                Nothing -> pure (Left (AdmissionFailed (IncompatibleControl
+                  "Automatic thread creation is unavailable. Supply an existing threadId.")))
+                Just create -> case admitObject create KM.empty of
+                  Left reason -> pure (Left (AdmissionFailed reason))
+                  Right request -> do
+                    result <- native request
+                    case result of
+                      Responded value -> case parseCreatedThread value of
+                        Nothing -> pure (Left (UnexpectedReply Nothing
+                          "Codex may have created a thread but returned an unrecognized ID. Inspect codex_thread_list."))
+                        Just thread -> case admit tool (KM.insert "threadId" (toJSON thread) fields) of
+                          Left _ -> pure (Left (UnexpectedReply (Just thread)
+                            "Codex created the thread but its ID could not be admitted by turn/start."))
+                          Right admitted -> submit budget thread admitted
+                      _ -> pure (Right (CallResult Nothing result))
+      in case lookupTool name registry of
+           Nothing -> pure (Left (AdmissionFailed (unavailable catalog)))
+           Just tool | name == "codex_turn_start" -> start tool
+                     | otherwise -> case admit tool arguments of
+                         Left reason -> pure (Left (AdmissionFailed reason))
+                         Right request -> Right . CallResult Nothing <$> native request
+
+    unavailable catalog = case find ((== name) . toolNameFor) (Map.keys controlMethods) of
       Just method -> case controlSelection method (compilationOf catalog) of
         Unsupported reason -> IncompatibleControl ("This control is incompatible with the current Codex schema. " <> T.pack reason)
         Missing -> IncompatibleControl "This control is absent from the current Codex schema. Check codex_help for version and mode."

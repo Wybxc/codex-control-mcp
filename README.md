@@ -8,7 +8,7 @@ The bridge connects to the Codex Managed Daemon, so MCP clients and official Cod
 
 ### 1. Install
 
-You need macOS or Linux and a Codex CLI with Managed Daemon support (tested with Codex 0.175.0).
+You need macOS or Linux and a Codex CLI with Managed Daemon support (tested with Codex 0.177.1).
 
 **Homebrew**
 
@@ -95,8 +95,9 @@ For clients running on another machine or in the cloud, see [Remote MCP access](
 | `codex_thread_list` | Find existing threads and their IDs |
 | `codex_thread_read` | Inspect a thread |
 | `codex_thread_start` / `codex_thread_resume` | Create or resume a thread |
-| `codex_turn_start` | Send a new task |
-| `codex_thread_turns_list` | Check the progress and status of turns |
+| `codex_turn_start` | Submit a task and optionally wait for its answer |
+| `codex_turn_wait` | Wait for a result or a request for human attention |
+| `codex_thread_turns_list` | Page stored turn history |
 | `codex_turn_steer` | Redirect a running turn |
 | `codex_turn_interrupt` | Request interruption of a running turn |
 | `codex_thread_goal_get` | Inspect a thread's goal |
@@ -104,9 +105,22 @@ For clients running on another machine or in the cloud, see [Remote MCP access](
 
 Other available tools cover thread history, goal management, renaming and archiving. The tool catalog is generated from the running Codex version. Add `--experimental` to the server command to include supported experimental methods and fields.
 
-Find a stored thread or create one. Resume a stored thread when needed, then pass its `thread.id` as `threadId` to `codex_turn_start`. Save the returned `turn.id` and check the turn status to confirm completion. A turn start acknowledges submission. Use a persistent thread Goal to track longer-running work across turns. Open the same thread in an official Codex client to handle approvals and interactive input.
+For a short task, call `codex_turn_start` with `waitMs` to submit and wait in one round trip. Supply an existing `threadId` or omit it when the published schema permits creating a normal thread with Codex defaults:
 
-Each control links to the [official App Server reference](https://learn.chatgpt.com/docs/app-server). Follow the MCP input schema for the arguments this bridge accepts. Call `codex_help` with `{}` to check the connection or with `{"tools":["thread/start","codex_turn_start","turn/steer"]}` to look up several controls by exact MCP or native RPC name. Help is available while the bridge starts or reconnects and labels a disconnected catalog as historical. Where the version format is recognized, help also shows a candidate release-specific reference alongside the [official Markdown](https://learn.chatgpt.com/docs/app-server.md).
+```json
+{
+  "input": [{"type": "text", "text": "Calculate 37 × 19. Do not call tools."}],
+  "waitMs": 10000
+}
+```
+
+Save the returned `threadId` and `turnId`. Call `codex_turn_wait` with those IDs and an optional `timeoutMs` to continue waiting. The observation budget is at most 15 seconds per call, and waiting can time out or be cancelled while Codex continues working. Omit `waitMs` to return after submission. A wait reports `status`, `terminal`, `waitOutcome`, and any Codex `error`. A completed answer is returned in `finalMessage` when available. A legacy unphased answer carries its own source label. Very large answers carry `finalMessageTruncated` when the text reaches the bridge's cache limit.
+
+If the bridge can see an approval or input request, the wait returns `needsAttention` with the visible request or thread status. Respond in an official Codex client. Visibility depends on the native connection and the backend's request routing. Use a persistent thread Goal to track work across turns.
+
+After a connection loss the bridge can look for recent stored turns using native history. An ephemeral turn depends on the original bridge connection and its bounded observation cache. A wait reports `observationLost` if it cannot re-establish an observation or recover the result. If `thread/items/list` is unsupported for a thread, use `codex_turn_wait` for the answer or `codex_thread_turns_list` for stored turns.
+
+Each control links to the [official App Server reference](https://learn.chatgpt.com/docs/app-server). Follow the MCP input schema for the arguments this bridge accepts. Call `codex_help` with `{}` to check the connection or with `{"tools":["thread/start","codex_turn_start","turn/steer"]}` to look up several controls by exact MCP or native RPC name. Help distinguishes schema exposure from runtime responses on the current connection. An exposed tool has unknown backend availability until an actual call confirms support or returns a definitive unsupported-method response. Help labels a disconnected catalog as historical. Where the version format is recognized, help also shows a candidate release-specific reference alongside the [official Markdown](https://learn.chatgpt.com/docs/app-server.md).
 
 To work in a new project directory, open that directory in an official Codex client and create a thread there, then find it through MCP. Project trust and permission settings remain under the official client's control.
 
@@ -127,7 +141,7 @@ tunnel-client run \
 
 Replace the paths and HOME with your actual values. Include CODEX_HOME in the clean environment if you use a non-default Codex home. Keep the key in an owner-only file outside task workspaces and run only one tunnel client per stdio binding.
 
-Add the tunnel-backed MCP server in ChatGPT and verify that it can read an existing thread.
+Add the tunnel-backed MCP server in ChatGPT and verify that it can read an existing thread. The tunnel can apply a per-call deadline, so use short wait windows and save the returned IDs for subsequent calls. Keep the same stdio bridge process available for the lifetime of ephemeral turns.
 
 ### Cloudflare Tunnel and Access
 
@@ -206,7 +220,7 @@ cabal run codex-mcp -- schema list --schema-dir ./schemas
 
 The bridge is written in Haskell. It generates the MCP tool catalog from Codex's RPC schema, checks requests against that schema and its built-in control policy, and forwards admitted requests to the managed daemon.
 
-Tests cover schema handling, request admission, catalog diagnostics and RPC concurrency. See the [compatibility fixtures](test/fixtures/codex-0.175.0/README.md) for the tested upstream schema version.
+Tests cover schema handling, request admission, catalog diagnostics, RPC concurrency, and turn observation across response races and connection changes. See the [compatibility fixtures](test/fixtures/codex-0.175.0/README.md) for the tested upstream schema version.
 
 When contributing support for a new Codex control, consider its upstream semantics and permission implications as well as its schema compatibility.
 
