@@ -1,28 +1,30 @@
 module Bridge
   ( Bridge, BridgeError (..), Outcome (..), FailureReason (..), withBridge, listTools, callTool, inspect
+  , schemaReportFromDirectory, inspectSchema
   ) where
 
 import Config (Duration)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, displayException, finally, fromException, mask_, tryJust)
-import Control.Monad (unless, when)
+import Control.Monad (forM_, unless, when)
 import Control.Retry (applyAndDelay, capDelay, defaultRetryStatus, exponentialBackoff)
 import Data.Aeson
 import Data.IORef
 import Data.Text (Text)
-import qualified Data.Text as T
-import MCP.Server.JsonRpc (notificationMethod)
+import qualified Data.Text.IO as TIO
+import MCP.Server.JsonRpc (errorCode, notificationMethod)
 import qualified Network.WebSockets as WS
 import System.IO (hPutStrLn, stderr)
 import Daemon
 import Rpc
 import Schema
+import SchemaDocument (loadDocuments)
 import Transport
 
 newtype Bridge = Bridge (TVar BridgeState)
 data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
-data Catalog = Catalog Binary Registry
+data Catalog = Catalog Binary Compilation
 data LiveConnection = LiveConnection Connection Catalog
 
 data BridgeError = Unavailable | AdmissionFailed CallError
@@ -46,8 +48,9 @@ withBridge settings publishChanged run = do
             writeTVar state (Online live)
           writeIORef published True
           (do
-              when (maybe True ((/= registryOf catalog) . registryOf) previous) publishChanged
-              hPutStrLn stderr ("codex-mcp: connected to " <> T.unpack actual)
+              logLine ("connected to Codex " <> actual)
+              forM_ (catalogDiagnostics (compilationOf catalog)) logLine
+              when (interfaceChanged previous catalog) publishChanged
               atomically retry
             ) `finally` atomically (writeTVar state (Offline (Just catalog)))
       atomically $ do
@@ -81,7 +84,18 @@ cachedCatalog (Offline cache) = cache
 cachedCatalog (Online (LiveConnection _ catalog)) = Just catalog
 
 registryOf :: Catalog -> Registry
-registryOf (Catalog _ registry) = registry
+registryOf = executableRegistry . compilationOf
+
+compilationOf :: Catalog -> Compilation
+compilationOf (Catalog _ compilation) = compilation
+
+interfaceChanged :: Maybe Catalog -> Catalog -> Bool
+interfaceChanged Nothing catalog = not (null (registryTools (registryOf catalog)))
+interfaceChanged (Just old@(Catalog oldBinary _)) new@(Catalog newBinary _) =
+  oldBinary /= newBinary && not (sameToolInterface (registryOf old) (registryOf new))
+
+logLine :: Text -> IO ()
+logLine = TIO.hPutStrLn stderr . ("codex-mcp: " <>)
 
 withValidatedConnection :: Discovery -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
 withValidatedConnection settings cache use = do
@@ -90,7 +104,7 @@ withValidatedConnection settings cache use = do
     let identity = daemonIdentity verified
     catalog <- case cache of
       Just previous@(Catalog cached _) | cached == identity -> pure previous
-      _ -> Catalog identity <$> withSchemaDocuments settings verified compileRegistry
+      _ -> Catalog identity <$> withSchemaDocuments settings verified compileCatalog
     use (LiveConnection connection catalog) (daemonVersion verified)
 
 awaitReady :: TVar BridgeState -> STM BridgeState
@@ -126,6 +140,15 @@ inspect settings run = do
   daemon <- discover settings
   connect settings daemon (const run)
 
+schemaReportFromDirectory :: FilePath -> IO [Value]
+schemaReportFromDirectory directory = do
+  documents <- loadDocuments directory
+  either (ioError . userError) (pure . catalogReport) (compileCatalog documents)
+
+inspectSchema :: Discovery -> ([Value] -> IO ()) -> IO ()
+inspectSchema settings use = inspect settings $ \daemon ->
+  withSchemaDocuments settings daemon (fmap catalogReport . compileCatalog) >>= use
+
 connect :: Discovery -> Daemon -> (Connection -> VerifiedDaemon -> IO ()) -> IO ()
 connect settings daemon run = withUnixWebSocket (socketPath daemon) $ \ws -> do
   let wire = RpcWire (WS.receiveData ws) (WS.sendTextData ws)
@@ -133,7 +156,9 @@ connect settings daemon run = withUnixWebSocket (socketPath daemon) $ \ws -> do
     reply <- initialize connection (experimental settings)
     result <- case reply of
       Responded value -> pure value
-      _ -> fail "Codex initialize failed"
+      Rejected err -> fail ("Codex rejected initialization with RPC error " <> show (errorCode err))
+      NotDispatched reason -> fail ("Codex initialization was not sent: " <> show reason)
+      Indeterminate reason -> fail ("Codex initialization did not complete: " <> show reason)
     verified <- verifyDaemon daemon result
     initialized connection
     run connection verified

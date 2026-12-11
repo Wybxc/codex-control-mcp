@@ -5,8 +5,10 @@ module SchemaDocument
   ( Documents, loadDocuments, lookupTarget, resolve, onlyFields, closeSchema
   , ClosedSchema, ObjectSchema, LocalSchema, Validation (..)
   , schemaValue, objectValue, schemaDescription, acceptsIntegerIds
-  , asExplicitObject, emptyObject, wrappedObject, intersectBoundary, restrictObject, checkObjectBoundary
-  , anyValue, literal, arrayOf, closedObject, validateSchema, validateObject
+  , asExplicitObject, emptyObject, wrappedObject, intersectBoundary, restrictObject
+  , limitToDeclaredFields, checkObjectBoundary
+  , anyValue, literal, stringValue, integerValue, booleanValue, nullable
+  , arrayOf, closedObject, validateSchema, validateObject
   ) where
 
 import Control.Monad ((>=>), forM, forM_, unless, when)
@@ -379,6 +381,14 @@ anyValue = BooleanSchema True
 literal :: Value -> LocalSchema
 literal value = Constraints noAnnotations [Constant value]
 
+stringValue, integerValue, booleanValue :: LocalSchema
+stringValue = Constraints noAnnotations [Types (StringType :| [])]
+integerValue = Constraints noAnnotations [Types (IntegerType :| [])]
+booleanValue = Constraints noAnnotations [Types (BooleanType :| [])]
+
+nullable :: LocalSchema -> LocalSchema
+nullable schema = Constraints noAnnotations [AnyOf (literal Null :| [schema])]
+
 arrayOf :: LocalSchema -> LocalSchema
 arrayOf value = Constraints noAnnotations [Types (ArrayType :| []), Items value]
 
@@ -406,8 +416,26 @@ restrictObject :: ObjectSchema -> LocalSchema -> ObjectSchema
 restrictObject (ObjectSchema definitions notes rules) policy =
   ObjectSchema definitions notes (rules ++ [AllOf (fmap absurd policy :| [])])
 
--- Identify unconditional conflicts at the root. Branching and nested
--- constraints still go through the full validator at admission.
+-- Codex can omit experimental fields from a generated record without closing
+-- additionalProperties. For a plain record, use its declarations as the
+-- advertised interface. Leave composed schemas to the existing intersection.
+limitToDeclaredFields :: ClosedSchema -> LocalSchema -> LocalSchema
+limitToDeclaredFields (ClosedSchema definitions root) boundary
+  | Just (Constraints _ rules) <- rootSchema definitions root
+  , not (any composed rules)
+  , [declared] <- [fields | ObjectFields (Just fields) _ _ <- rules]
+  , Constraints notes [objectType, ObjectFields (Just fields) required extra] <- boundary =
+      Constraints notes [objectType, ObjectFields (Just (KM.filterWithKey (\key _ -> KM.member key declared) fields)) required extra]
+  | otherwise = boundary
+  where
+    composed (AllOf _) = True
+    composed (AnyOf _) = True
+    composed (OneOf _) = True
+    composed (Not _) = True
+    composed _ = False
+
+-- Identify only unconditional contradictions. A successful check says
+-- nothing about satisfiability; all constraints still apply at admission.
 checkObjectBoundary :: LocalSchema -> ClosedSchema -> Either String ()
 checkObjectBoundary boundary (ClosedSchema definitions root) =
   case boundary of

@@ -4,6 +4,11 @@ version: 0.1.0.0
 synopsis: MCP bridge for the Codex Managed App Server
 build-type: Simple
 extra-doc-files: README.md
+extra-source-files:
+  test/fixtures/codex-0.175.0/README.md
+  test/fixtures/codex-0.175.0/LICENSE
+  test/fixtures/codex-0.175.0/stable/*.json
+  test/fixtures/codex-0.175.0/experimental/*.json
 
 common settings
   default-language: GHC2021
@@ -14,15 +19,15 @@ common settings
 library
   default-language: GHC2021
   build-depends: bridge-internal
-  reexported-modules: Bridge, Config, Daemon, Mcp, Schema, SchemaDocument, ToolPolicy
+  reexported-modules: Bridge, Config, Daemon, Mcp
 
 -- The executable uses the public library. The test suite also exercises the
 -- private RPC runtime with a simulated wire.
 library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, SchemaDocument, ToolPolicy
-  other-modules: Paths_codex_mcp, McpHttp, Transport
+  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, SchemaDocument
+  other-modules: Paths_codex_mcp, McpHttp, ToolPolicy, Transport
   autogen-modules: Paths_codex_mcp
   build-depends:
     async, containers, crypton >=2 && <3, directory, filepath, http-types,

@@ -9,8 +9,6 @@ import Config
 import Daemon
 import qualified Mcp
 import Options.Applicative
-import Schema (catalogReport)
-import SchemaDocument (loadDocuments)
 import System.Exit (die)
 
 data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource
@@ -29,12 +27,8 @@ run :: Command -> IO ()
 run (Status settings) =
   Bridge.inspect settings (BL.putStrLn . encode . daemonJson)
 run (ListSchema source) = case source of
-  LocalBundle directory -> do
-    documents <- loadDocuments directory
-    entries <- either (ioError . userError) pure (catalogReport documents)
-    BL.putStrLn (encode entries)
-  LiveDaemon settings -> Bridge.inspect settings $ \daemon ->
-    withSchemaDocuments settings daemon catalogReport >>= BL.putStrLn . encode
+  LocalBundle directory -> Bridge.schemaReportFromDirectory directory >>= BL.putStrLn . encode
+  LiveDaemon settings -> Bridge.inspectSchema settings (BL.putStrLn . encode)
 run (Serve (ServeConfig settings transport duration)) = case transport of
   Stdio -> Mcp.serveStdio settings duration
   Http http -> Mcp.serveHttp settings duration http

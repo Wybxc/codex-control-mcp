@@ -33,11 +33,15 @@ main = defaultMain $ testGroup "bridge"
       , testCase "reject malformed constraints, unresolved references and name collisions" testFailures
       , testCase "recursive validation reports resource exhaustion" testBudget
       , testCase "fixed control catalog degrades locally" testControlCatalog
+      , testCase "empty catalog reports its status without treating absence as incompatibility" testEmptyCatalog
+      , testCase "tool interface comparison ignores diagnostic-only changes" testToolInterface
+      , testCase "Codex 0.175.0 generated schemas compile offline" testGeneratedSchemas
       , testCase "restricted calls require present object parameters" testPresence
       , testCase "audited controls accept ordinary settings and reject overrides" testControlFields
       , testCase "goal tools cannot claim human provenance" testGoalProvenance
       , testCase "contradictory schemas survive both parameter representations" testContradiction
-      , testCase "rendering retains both upstream and policy allOf constraints" testConjunction
+      , testCase "rendering retains upstream and boundary conjuncts" testConjunction
+      , testCase "compatibility checks keep satisfiable alternatives" testConservativeCompatibility
       , testCase "request IDs use supported Codex representations" testRequestIds
       , QC.testProperty "serialized constraints agree with an independent oracle" propertySchema
       , QC.testProperty "codec representations preserve upstream validation and payloads" propertyCodecs
@@ -78,10 +82,16 @@ bundle variants = Map.singleton "ClientRequest.json" (object ["oneOf" .= variant
 
 codecFor :: Text -> Bool -> Maybe Value -> Either String ParamCodec
 codecFor name required schema = do
-  registry <- compileRegistry (bundle [request name required schema])
+  registry <- buildRegistry (bundle [request name required schema])
   case registryTools registry of
     [tool] -> pure (toolCodec tool)
     _ -> Left "Expected one tool"
+
+buildRegistry :: Documents -> Either String Registry
+buildRegistry = fmap executableRegistry . compileCatalog
+
+buildReport :: Documents -> Either String [Value]
+buildReport = fmap catalogReport . compileCatalog
 
 getTool :: Registry -> Text -> IO ExecutableTool
 getTool registry name = maybe (fail ("Missing tool " <> T.unpack name)) pure (lookupTool name registry)
@@ -107,7 +117,7 @@ testReferences = do
             ["a/b~ c" .= object ["type" .= String "string", "minLength" .= (2 :: Int)]]])
         ]
       good = KM.fromList ["name" .= String "root", "next" .= object ["back" .= object ["name" .= String "leaf"]]]
-  registry <- expectRight (compileRegistry docs)
+  registry <- expectRight (buildRegistry docs)
   tool <- getTool registry "codex_thread_read"
   let codec = toolCodec tool
       fields = inputSchema codec
@@ -155,7 +165,7 @@ testLegacyOptions =
 testFailures :: IO ()
 testFailures = do
   let single schema = do
-        report <- expectRight (catalogReport (bundle [request "thread/read" True (Just schema)]))
+        report <- expectRight (buildReport (bundle [request "thread/read" True (Just schema)]))
         rowStatus report "thread/read" @?= ["unsupported"]
   single (ref "missing.json")
   single (object ["type" .= ([String "object", String "object"])])
@@ -167,7 +177,7 @@ testFailures = do
   single (object ["readOnly" .= String "true"])
   single (object ["examples" .= Bool False])
   forM_ [bundle [], bundle [object []], Map.empty] $ \docs ->
-    assertBool "An unreadable protocol must fail globally" (isLeft (compileRegistry docs))
+    assertBool "An unreadable protocol must fail globally" (isLeft (buildRegistry docs))
 
 testBudget :: IO ()
 testBudget = do
@@ -191,9 +201,10 @@ testControlCatalog = do
         , request "thread/goal/get" False Nothing, request "thread/goal/get" False Nothing
         , request "thread/resume" True (Just conflict), wrongMethod
         ]
-  registry <- expectRight (compileRegistry docs)
-  map toolName (registryTools registry) @?= ["codex_thread_archive", "codex_thread_read"]
-  report <- expectRight (catalogReport docs)
+  compilation <- expectRight (compileCatalog docs)
+  map toolName (registryTools (executableRegistry compilation)) @?= ["codex_thread_archive", "codex_thread_read"]
+  let report = catalogReport compilation
+      diagnostics = catalogDiagnostics compilation
   rowStatus report "thread/read" @?= ["executable"]
   rowStatus report "thread/archive" @?= ["executable"]
   rowStatus report "command/exec" @?= ["excluded"]
@@ -201,17 +212,75 @@ testControlCatalog = do
   rowStatus report "thread/goal/get" @?= ["unsupported", "unsupported"]
   rowStatus report "thread/resume" @?= ["unsupported"]
   rowStatus report "thread/name/set" @?= ["unsupported"]
+  rowStatus report "project/list" @?= ["missing"]
+  take 1 diagnostics @?= ["2 controls available, 4 incompatible, 14 missing"]
+  length diagnostics @?= 5
+  assertBool "Startup diagnostics logged an excluded RPC" (all (not . T.isInfixOf "command/exec") diagnostics)
+  assertBool "Missing reason for the unsupported constraint"
+    (any (T.isPrefixOf "model/list disabled:") diagnostics && any (T.isInfixOf "pattern") diagnostics)
+
+testEmptyCatalog :: IO ()
+testEmptyCatalog = do
+  let docs = bundle [request "thread/start" False Nothing, request "command/exec" False Nothing]
+  compilation <- expectRight (compileCatalog docs)
+  let report = catalogReport compilation
+  map toolName (registryTools (executableRegistry compilation)) @?= []
+  rowStatus report "thread/start" @?= ["unsupported"]
+  rowStatus report "thread/read" @?= ["missing"]
+  take 2 (catalogDiagnostics compilation) @?=
+    [ "0 controls available, 1 incompatible, 19 missing"
+    , "connected, but no compatible control tools are available"
+    ]
+
+testToolInterface :: IO ()
+testToolInterface = do
+  let control = request "thread/read" True (Just objectType)
+      updated = request "thread/read" True (Just (object ["type" .= String "object", "required" .= [String "threadId"]]))
+      incompatible = request "thread/read" True (Just (object ["pattern" .= String "unsupported"]))
+      diagnosticOnly = request "model/list" True (Just (object ["pattern" .= String "unsupported"]))
+  original <- expectRight (buildRegistry (bundle [control]))
+  changedDiagnostics <- expectRight (buildRegistry (bundle [control, diagnosticOnly]))
+  changedArguments <- expectRight (buildRegistry (bundle [updated]))
+  removedTool <- expectRight (buildRegistry (bundle [incompatible]))
+  assertBool "Diagnostic-only changes affected the MCP interface" (sameToolInterface original changedDiagnostics)
+  assertBool "A change to the tool schema was missed" (not (sameToolInterface original changedArguments))
+  assertBool "A tool removal was missed" (not (sameToolInterface original removedTool))
+
+testGeneratedSchemas :: IO ()
+testGeneratedSchemas =
+  forM_ [("stable", "missing", 7), ("experimental", "executable", 10)] $ \(mode, experimentalStatus, count) -> do
+    docs <- loadDocuments ("test/fixtures/codex-0.175.0/" <> mode)
+    compilation <- expectRight (compileCatalog docs)
+    let registry = executableRegistry compilation
+        report = catalogReport compilation
+    length (registryTools registry) @?= count
+    forM_ ["project/list", "project/read", "thread/items/read"] $ \name ->
+      rowStatus report name @?= [experimentalStatus]
+    tool <- getTool registry "codex_turn_start"
+    let text = object
+          ["type" .= String "text", "text" .= String "Continue the task",
+           "text_elements" .= [object ["byteRange" .= object ["start" .= (0 :: Int), "end" .= (8 :: Int)]]]]
+        turnArgs = KM.fromList ["threadId" .= String "fixture", "input" .= [text], "model" .= String "fixture-model"]
+    admitted <- expectRight (admit tool turnArgs)
+    requestParts admitted @?= ("turn/start", Just (Object turnArgs))
+    assertBool "The real Codex schema accepted a non-array input"
+      (isLeft (admit tool (KM.insert "input" Null turnArgs)))
+    assertBool "The Codex schema bypassed the local environment boundary"
+      (isLeft (admit tool (KM.insert "cwd" (String "/fixture") turnArgs)))
+    start <- getTool registry "codex_thread_start"
+    let project = KM.singleton "projectId" (String "fixture")
+    isLeft (admit start project) @?= (mode == "stable")
 
 testPresence :: IO ()
 testPresence = do
-  let nullable = object ["type" .= [String "object", String "null"]]
+  let nullableObject = object ["type" .= [String "object", String "null"]]
       docs = bundle
-        [ request "thread/start" False (Just nullable), request "turn/steer" False Nothing
+        [ request "thread/start" False (Just nullableObject), request "turn/steer" False Nothing
         , request "thread/resume" True (Just stringType), request "thread/list" False Nothing
         ]
-  registry <- expectRight (compileRegistry docs)
+  registry <- expectRight (buildRegistry docs)
   map toolName (registryTools registry) @?= ["codex_thread_list", "codex_thread_start"]
-  report <- expectRight (catalogReport docs)
+  report <- expectRight (buildReport docs)
   rowStatus report "turn/steer" @?= ["unsupported"]
   rowStatus report "thread/resume" @?= ["unsupported"]
   tool <- getTool registry "codex_thread_start"
@@ -224,11 +293,11 @@ testControlFields :: IO ()
 testControlFields = do
   let threadSource = object
         [ "type" .= String "object"
-        , "properties" .= object ["model" .= stringType, "projectId" .= stringType]
+        , "properties" .= object ["model" .= stringType, "projectId" .= stringType, "ephemeral" .= Bool True]
         ]
       methods = ["thread/start", "thread/resume", "turn/start", "turn/steer"]
       docs = bundle [request name True (Just (if name == "thread/start" then threadSource else objectType)) | name <- methods]
-  registry <- expectRight (compileRegistry docs)
+  registry <- expectRight (buildRegistry docs)
   start <- getTool registry "codex_thread_start"
   let args = KM.fromList ["projectId" .= String "existing-project", "model" .= String "fixture-model", "ephemeral" .= True]
   (requestParts <$> expectRight (admit start args)) >>= (@?= ("thread/start", Just (Object args)))
@@ -246,6 +315,17 @@ testControlFields = do
   (requestParts <$> expectRight (admit turn turnArgs)) >>= (@?= ("turn/start", Just (Object turnArgs)))
   assertBool "Text with a privileged role passed" (isLeft (admit steer (KM.insert "input"
     (toJSON [object ["type" .= String "text", "text" .= String "test", "role" .= String "developer"]]) target)))
+  let page = object ["limit" .= (10 :: Int), "itemsView" .= String "summary"]
+      resumeArgs = KM.insert "initialTurnsPage" page target
+      nestedSelect = object ["provider" .= String "fixture"]
+      nestedText = object ["type" .= String "text", "text" .= String "example", "text_elements" .=
+        [object ["byteRange" .= object ["start" .= (0 :: Int), "end" .= (1 :: Int)], "role" .= String "developer"]]]
+  (requestParts <$> expectRight (admit resume resumeArgs)) >>= (@?= ("thread/resume", Just (Object resumeArgs)))
+  forM_ [ (turn, KM.insert "model" nestedSelect turnArgs)
+        , (turn, KM.insert "input" (toJSON [nestedText]) turnArgs)
+        , (resume, KM.insert "initialTurnsPage" (object ["permissions" .= Null]) target)
+        ] $ \(tool, arguments) ->
+          assertBool "A nested control passed through a reviewed structured field" (isLeft (admit tool arguments))
   forM_ [(resume, target, "cwd"), (resume, target, "history"), (turn, turnArgs, "cwd"),
          (turn, turnArgs, "sandboxPolicy"), (turn, turnArgs, "toolOutput")] $ \(tool, argsForTool, key) ->
     assertBool ("An execution override passed: " <> Key.toString key) (isLeft (admit tool (KM.insert key Null argsForTool)))
@@ -253,7 +333,7 @@ testControlFields = do
 testGoalProvenance :: IO ()
 testGoalProvenance = do
   let docs = bundle [request method True (Just objectType) | method <- ["thread/goal/get", "thread/goal/set", "thread/goal/clear"]]
-  registry <- expectRight (compileRegistry docs)
+  registry <- expectRight (buildRegistry docs)
   forM_ ["codex_thread_goal_set", "codex_thread_goal_clear"] $ \name -> do
     tool <- getTool registry name
     let args = KM.singleton "threadId" (String "fixture")
@@ -265,7 +345,7 @@ testGoalProvenance = do
   -- If an upstream version demands human provenance, the tool cannot be used.
   let incompatible = object ["type" .= String "object", "required" .= [String "origin"],
         "properties" .= object ["origin" .= object ["const" .= String "user"]]]
-  incompatibleReport <- expectRight (catalogReport (bundle [request "thread/goal/set" True (Just incompatible)]))
+  incompatibleReport <- expectRight (buildReport (bundle [request "thread/goal/set" True (Just incompatible)]))
   rowStatus incompatibleReport "thread/goal/set" @?= ["unsupported"]
 
 testContradiction :: IO ()
@@ -294,7 +374,7 @@ testConjunction = do
       docs = Map.insert "TurnStartParams.json" source
         (bundle [request "turn/start" True (Just (ref "TurnStartParams.json"))])
       valid = KM.singleton "threadId" (String "fixture")
-  registry <- expectRight (compileRegistry docs)
+  registry <- expectRight (buildRegistry docs)
   codec <- toolCodec <$> getTool registry "codex_turn_start"
   let published = Object (inputSchema codec)
   KM.lookup "type" (inputSchema codec) @?= Just (String "object")
@@ -304,6 +384,16 @@ testConjunction = do
     accepted (decodeArguments codec arguments) @?= validByOracle
     accepted (validateSchema rendered (Object arguments)) @?= validByOracle
 
+testConservativeCompatibility :: IO ()
+testConservativeCompatibility = do
+  let source = object ["type" .= String "object", "anyOf" .=
+        [object ["required" .= [String "permissions"]], object ["required" .= [String "model"]]]]
+  registry <- expectRight (buildRegistry (bundle [request "thread/start" True (Just source)]))
+  tool <- getTool registry "codex_thread_start"
+  let fields = KM.singleton "model" (String "fixture")
+  admitted <- expectRight (admit tool fields)
+  requestParts admitted @?= ("thread/start", Just (Object fields))
+
 testRequestIds :: IO ()
 testRequestIds = do
   let withId ident = bundle [object ["properties" .= object
@@ -312,11 +402,11 @@ testRequestIds = do
       codexUnion = object ["anyOf" .= [stringType, object ["type" .= String "integer", "format" .= String "int64"]]]
   forM_ [integerType, object ["type" .= String "number"], codexUnion,
          object ["oneOf" .= [integerType, stringType]], object ["type" .= [String "integer", String "string"]]] $ \ident -> do
-    registry <- expectRight (compileRegistry (withId ident))
+    registry <- expectRight (buildRegistry (withId ident))
     map toolName (registryTools registry) @?= ["codex_thread_read"]
   forM_ [stringType, object ["type" .= String "integer", "maximum" .= (10 :: Int)],
          object ["oneOf" .= [integerType, object ["type" .= String "number"]]]] $ \ident -> do
-    report <- expectRight (catalogReport (withId ident))
+    report <- expectRight (buildReport (withId ident))
     rowStatus report "thread/read" @?= ["unsupported"]
 
 propertySchema :: Int -> QC.Property
@@ -364,7 +454,7 @@ propertyCodecs numbers = QC.conjoin
 
 propertyAdmission :: Bool -> Bool -> Bool -> QC.Property
 propertyAdmission textInput addOverride nonempty =
-  case compileRegistry (bundle [request "turn/start" True (Just upstream)]) of
+  case buildRegistry (bundle [request "turn/start" True (Just upstream)]) of
     Left err -> QC.counterexample err False
     Right registry ->
       let outcome = lookupTool "codex_turn_start" registry >>= either (const Nothing) Just . (`admit` args)
@@ -409,7 +499,7 @@ testDialect = do
 withRequests :: (AdmittedRequest -> AdmittedRequest -> IO a) -> IO a
 withRequests run = do
   let docs = bundle [request "thread/list" False Nothing, request "thread/read" False Nothing]
-  registry <- expectRight (compileRegistry docs)
+  registry <- expectRight (buildRegistry docs)
   first <- getTool registry "codex_thread_list" >>= \tool -> expectRight (admit tool KM.empty)
   second <- getTool registry "codex_thread_read" >>= \tool -> expectRight (admit tool KM.empty)
   run first second

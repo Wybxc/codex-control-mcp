@@ -1,6 +1,7 @@
 module Schema
   ( ExecutableTool, toolName, toolDescription, toolCodec
-  , Registry, registryTools, lookupTool, compileRegistry, catalogReport
+  , Registry, registryTools, lookupTool, sameToolInterface
+  , Compilation, compileCatalog, executableRegistry, catalogReport, catalogDiagnostics
   , ParamCodec, inputSchema, decodeArguments
   , AdmittedRequest, CallError (..), admit, requestParts
   ) where
@@ -82,29 +83,22 @@ data DiscoveredMethod = DiscoveredMethod
   , methodSchemaCheck :: Either String ()
   }
 
-data Selection = Excluded | Unsupported String | Executable ExecutableTool
+data Selection = Excluded | Missing | Unsupported String | Executable ExecutableTool
+data CatalogEntry = CatalogEntry !MethodName !Text !Text !Selection
+data Compilation = Compilation !Registry [CatalogEntry]
 
-compileRegistry :: Documents -> Either String Registry
-compileRegistry docs = do
-  methods <- selectMethods docs
-  let tools = Map.fromList [(toolName tool, tool) | (_, Executable tool) <- methods]
-  tools `seq` pure (Registry tools)
+executableRegistry :: Compilation -> Registry
+executableRegistry (Compilation registry _) = registry
 
-catalogReport :: Documents -> Either String [Value]
-catalogReport docs = map entry . sortOn (discoveredName . fst) <$> selectMethods docs
+-- Compare the interface actually published by MCP. Diagnostic-only changes
+-- do not invalidate a client's tool list.
+sameToolInterface :: Registry -> Registry -> Bool
+sameToolInterface left right = describeTools left == describeTools right
   where
-    entry (method, outcome) =
-      let (status, summary, detail) = case outcome of
-            Excluded -> ("excluded", fallback, [])
-            Unsupported reason -> ("unsupported", fallback, ["reason" .= reason])
-            Executable compiled -> ("executable", toolDescription compiled, [])
-          fallback = describe method Nothing
-      in object (["name" .= discoveredName method, "method" .= rpcMethod method,
-                   "description" .= summary, "status" .= (status :: Text),
-                   "exposed" .= (status == "executable")] ++ detail)
+    describeTools = map (\tool -> (toolName tool, toolDescription tool, inputSchema (toolCodec tool))) . registryTools
 
-selectMethods :: Documents -> Either String [(DiscoveredMethod, Selection)]
-selectMethods docs = do
+compileCatalog :: Documents -> Either String Compilation
+compileCatalog docs = do
   methods <- discoverMethods docs
   let candidates = [(method, Map.lookup (rpcMethod method) controlMethods) | method <- methods]
       names = Map.fromListWith (+) [(discoveredName method, 1 :: Int) | (method, Just _) <- candidates]
@@ -115,7 +109,41 @@ selectMethods docs = do
         | otherwise = either Unsupported Executable (compileTool docs boundary candidate)
         where
           name = discoveredName candidate
-  pure [(method, select candidate) | candidate@(method, _) <- candidates]
+      discovered =
+        [CatalogEntry (rpcMethod method) (discoveredName method) (describe method Nothing) (select candidate)
+        | candidate@(method, _) <- candidates]
+      missing = Map.keysSet controlMethods `Set.difference` Set.fromList (map rpcMethod methods)
+      entries = discovered ++ [CatalogEntry method (toolNameFor method) (fallbackDescription method) Missing
+                              | method <- Set.toList missing]
+      tools = Map.fromList [(toolName tool, tool) | CatalogEntry _ _ _ (Executable tool) <- entries]
+  tools `seq` pure (Compilation (Registry tools) entries)
+
+catalogReport :: Compilation -> [Value]
+catalogReport (Compilation _ entries) = map entry (sortOn entryName entries)
+  where
+    entryName (CatalogEntry _ name _ _) = name
+    entry (CatalogEntry method name fallback outcome) =
+      let (status, summary, detail) = case outcome of
+            Excluded -> ("excluded", fallback, [])
+            Missing -> ("missing", fallback, [])
+            Unsupported reason -> ("unsupported", fallback, ["reason" .= reason])
+            Executable compiled -> ("executable", toolDescription compiled, [])
+      in object (["name" .= name, "method" .= method, "description" .= summary,
+                  "status" .= (status :: Text), "exposed" .= (status == "executable")] ++ detail)
+
+catalogDiagnostics :: Compilation -> [Text]
+catalogDiagnostics (Compilation (Registry tools) entries) =
+  [ count available <> " controls available, " <> count (Map.size disabled) <> " incompatible, "
+      <> count missing <> " missing"
+  ]
+  ++ ["connected, but no compatible control tools are available" | available == 0]
+  ++ [methodText method <> " disabled: " <> T.unwords (T.words (T.pack reason))
+     | (method, reason) <- Map.toList disabled]
+  where
+    available = Map.size tools
+    disabled = Map.fromList [(method, reason) | CatalogEntry method _ _ (Unsupported reason) <- entries]
+    missing = length [() | CatalogEntry _ _ _ Missing <- entries]
+    count = T.pack . show
 
 discoverMethods :: Documents -> Either String [DiscoveredMethod]
 discoverMethods docs = do
@@ -129,9 +157,12 @@ discoverMethods docs = do
     methodNode <- parseEither (\o -> o .: "properties" >>= (.: "method")) envelope
     (_, methodValue) <- resolve docs location methodNode
     method <- parseEither (withObject "RPC method" methodLiteral) methodValue >>= methodName
-    let name = "codex_" <> T.map sanitize (methodText method)
+    let name = toolNameFor method
         checkMethod = parseEither (withObject "RPC method" checkMethodShape) methodValue
     pure (DiscoveredMethod method name location envelope checkMethod)
+
+toolNameFor :: MethodName -> Text
+toolNameFor method = "codex_" <> T.map sanitize (methodText method)
   where
     sanitize c | isAsciiLower c || isAsciiUpper c || isDigit c = toLower c
                | otherwise = '_'
@@ -164,7 +195,8 @@ compileTool docs boundary method = do
         NativeControl
           | required -> pure (maybe (RequiredParams upstream) DirectObject (asExplicitObject upstream))
           | otherwise -> pure (OptionalParams upstream)
-        RestrictedObject limit -> do
+        RestrictedObject boundarySchema -> do
+          let limit = limitToDeclaredFields upstream boundarySchema
           checkObjectBoundary limit upstream
           let wrapped = RequiredParams (intersectBoundary upstream limit)
           pure $ case asExplicitObject upstream of
@@ -175,13 +207,16 @@ compileTool docs boundary method = do
 
 describe :: DiscoveredMethod -> Maybe Text -> Text
 describe method params =
-  fromMaybe ("Call the Codex App Server method " <> methodText (rpcMethod method) <> ".")
+  fromMaybe (fallbackDescription (rpcMethod method))
     (nonblank envelope <|> nonblank params)
   where
     envelope = case KM.lookup "description" (rpcEnvelope method) of
       Just (String description) -> Just description
       _ -> Nothing
     nonblank = (>>= \t -> if T.null (T.strip t) then Nothing else Just t)
+
+fallbackDescription :: MethodName -> Text
+fallbackDescription method = "Call the Codex App Server method " <> methodText method <> "."
 
 requestShape :: Object -> Parser (Maybe Value, Maybe (Bool, Value))
 requestShape o = do
