@@ -18,7 +18,6 @@ import System.IO (hPutStrLn, stderr)
 import Daemon
 import Rpc
 import Schema
-import ToolPolicy
 import Transport
 
 newtype Bridge = Bridge (TVar BridgeState)
@@ -26,11 +25,11 @@ data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
 data Catalog = Catalog Binary Registry
 data LiveConnection = LiveConnection Connection Catalog
 
-data BridgeError = Unavailable | AuthorizationFailed CallError
+data BridgeError = Unavailable | AdmissionFailed CallError
   deriving (Show, Eq)
 
-withBridge :: Discovery -> Policy -> IO () -> (Bridge -> IO a) -> IO a
-withBridge settings policy publishChanged run = do
+withBridge :: Discovery -> IO () -> (Bridge -> IO a) -> IO a
+withBridge settings publishChanged run = do
   state <- newTVarIO Starting
   withAsync (supervise state Nothing defaultRetryStatus) $ \supervisor -> do
     link supervisor
@@ -39,7 +38,7 @@ withBridge settings policy publishChanged run = do
     supervise state previousError retryStatus = do
       previous <- cachedCatalog <$> readTVarIO state
       published <- newIORef False
-      attempt <- tryJust synchronous $ withValidatedConnection settings policy previous $ \live@(LiveConnection connection catalog) actual ->
+      attempt <- tryJust synchronous $ withValidatedConnection settings previous $ \live@(LiveConnection connection catalog) actual ->
         mask_ $ do
           atomically $ do
             open <- connectionOpen connection
@@ -84,14 +83,14 @@ cachedCatalog (Online (LiveConnection _ catalog)) = Just catalog
 registryOf :: Catalog -> Registry
 registryOf (Catalog _ registry) = registry
 
-withValidatedConnection :: Discovery -> Policy -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
-withValidatedConnection settings policy cache use = do
+withValidatedConnection :: Discovery -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
+withValidatedConnection settings cache use = do
   daemon <- discover settings
   connect settings daemon $ \connection verified -> do
     let identity = daemonIdentity verified
     catalog <- case cache of
       Just previous@(Catalog cached _) | cached == identity -> pure previous
-      _ -> Catalog identity <$> withSchemaDocuments settings verified (compileRegistry policy)
+      _ -> Catalog identity <$> withSchemaDocuments settings verified compileRegistry
     use (LiveConnection connection catalog) (daemonVersion verified)
 
 awaitReady :: TVar BridgeState -> STM BridgeState
@@ -117,9 +116,9 @@ callTool duration (Bridge state) name arguments = do
 invoke :: Duration -> LiveConnection -> Text -> Object -> IO (Either BridgeError (Outcome Value))
 invoke duration (LiveConnection connection catalog) name arguments =
   case lookupTool name (registryOf catalog) of
-    Nothing -> pure (Left (AuthorizationFailed (UnknownTool name)))
-    Just tool -> case authorize tool arguments of
-      Left reason -> pure (Left (AuthorizationFailed reason))
+    Nothing -> pure (Left (AdmissionFailed (UnknownTool name)))
+    Just tool -> case admit tool arguments of
+      Left reason -> pure (Left (AdmissionFailed reason))
       Right request -> Right <$> dispatch duration connection request
 
 inspect :: Discovery -> (VerifiedDaemon -> IO ()) -> IO ()

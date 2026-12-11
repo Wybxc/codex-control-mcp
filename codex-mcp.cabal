@@ -35,7 +35,7 @@ executable codex-mcp
   hs-source-dirs: app
   main-is: Main.hs
   ghc-options: -threaded -rtsopts
-  build-depends: codex-mcp, containers, optparse-applicative
+  build-depends: codex-mcp, optparse-applicative
 
 test-suite bridge-tests
   import: settings
@@ -43,4 +43,5 @@ test-suite bridge-tests
   hs-source-dirs: test
   main-is: Main.hs
   ghc-options: -threaded
-  build-depends: bridge-internal, async, containers, stm, mcp-server, tasty, tasty-hunit, tasty-quickcheck
+  build-tool-depends: codex-mcp:codex-mcp
+  build-depends: bridge-internal, async, containers, stm, mcp-server, process, tasty, tasty-hunit, tasty-quickcheck

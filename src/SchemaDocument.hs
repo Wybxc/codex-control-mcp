@@ -5,7 +5,7 @@ module SchemaDocument
   ( Documents, loadDocuments, lookupTarget, resolve, onlyFields, closeSchema
   , ClosedSchema, ObjectSchema, LocalSchema, Validation (..)
   , schemaValue, objectValue, schemaDescription, acceptsIntegerIds
-  , asExplicitObject, emptyObject, wrappedObject, intersectPolicy, restrictObject
+  , asExplicitObject, emptyObject, wrappedObject, intersectBoundary, restrictObject, checkObjectBoundary
   , anyValue, literal, arrayOf, closedObject, validateSchema, validateObject
   ) where
 
@@ -18,6 +18,7 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
 import Data.Foldable (toList)
 import qualified Data.IntMap.Strict as IntMap
+import qualified Data.IntSet as IntSet
 import Data.List (stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import Data.Map.Strict (Map)
@@ -388,8 +389,8 @@ closedFields :: KM.KeyMap (Schema ref) -> [Key] -> [Rule ref]
 closedFields props required =
   [Types (ObjectType :| []), ObjectFields (Just props) (Just required) (Just (BooleanSchema False))]
 
-intersectPolicy :: ClosedSchema -> LocalSchema -> ClosedSchema
-intersectPolicy (ClosedSchema definitions body) policy =
+intersectBoundary :: ClosedSchema -> LocalSchema -> ClosedSchema
+intersectBoundary (ClosedSchema definitions body) policy =
   ClosedSchema definitions (Constraints noAnnotations [AllOf (body :| [fmap absurd policy])])
 
 asExplicitObject :: ClosedSchema -> Maybe ObjectSchema
@@ -404,6 +405,46 @@ asExplicitObject (ClosedSchema definitions root) = do
 restrictObject :: ObjectSchema -> LocalSchema -> ObjectSchema
 restrictObject (ObjectSchema definitions notes rules) policy =
   ObjectSchema definitions notes (rules ++ [AllOf (fmap absurd policy :| [])])
+
+-- Identify unconditional conflicts at the root. Branching and nested
+-- constraints still go through the full validator at admission.
+checkObjectBoundary :: LocalSchema -> ClosedSchema -> Either String ()
+checkObjectBoundary boundary (ClosedSchema definitions root) =
+  case boundary of
+    Constraints _ [Types (ObjectType :| []), ObjectFields (Just fields) _ (Just (BooleanSchema False))] ->
+      evalStateT (visit fields root) IntSet.empty
+    _ -> Left "Expected a closed object for the control boundary"
+  where
+    visit :: KM.KeyMap LocalSchema -> Schema Ref -> StateT IntSet.IntSet (Either String) ()
+    visit fields schema = case schema of
+      Reference (Ref i) -> do
+        seen <- get
+        unless (IntSet.member i seen) $ do
+          modify' (IntSet.insert i)
+          visit fields (definitions V.! i)
+      Constraints _ rules -> forM_ rules $ \rule -> case rule of
+        Types types | ObjectType `notElem` types -> incompatible
+        AllOf schemas -> mapM_ (visit fields) schemas
+        ObjectFields props (Just required) _ -> mapM_ (checkRequired fields props) required
+        Constant value | outside boundary value -> incompatible
+        Enumeration values | all (outside boundary) values -> incompatible
+        _ -> pure ()
+      BooleanSchema False -> incompatible
+      BooleanSchema True -> pure ()
+    incompatible = lift (Left "Upstream parameters cannot satisfy the object control boundary")
+    checkRequired fields props key = case KM.lookup key fields of
+      Nothing -> lift (Left ("Required parameter " <> Key.toString key <> " is outside the control boundary"))
+      Just (BooleanSchema True) -> pure ()
+      Just limit -> forM_ (props >>= KM.lookup key >>= rootSchema definitions) $ \source ->
+        case source of
+          Constraints _ [Constant value] | outside limit value -> impossibleField key
+          Constraints _ [Enumeration values] | all (outside limit) values -> impossibleField key
+          _ -> pure ()
+    impossibleField key =
+      lift (Left ("Required parameter " <> Key.toString key <> " has no permitted literal value"))
+    outside schema value = case validateSchema (ClosedSchema V.empty (fmap absurd schema)) value of
+      Invalid _ -> True
+      _ -> False
 
 emptyObject :: ObjectSchema
 emptyObject = ObjectSchema V.empty noAnnotations (closedFields KM.empty [])

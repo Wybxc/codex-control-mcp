@@ -14,20 +14,19 @@ import qualified MCP.Server as MCP
 import McpHttp
 import Bridge (Outcome (..), FailureReason (..))
 import Schema
-import ToolPolicy (Policy)
 
-serveStdio :: Discovery -> Policy -> Duration -> IO ()
-serveStdio settings policy duration = do
+serveStdio :: Discovery -> Duration -> IO ()
+serveStdio settings duration = do
   (notifier, source) <- MCP.newMcpNotifier
-  Bridge.withBridge settings policy (MCP.notifyToolsListChanged notifier) $ \bridge ->
+  Bridge.withBridge settings (MCP.notifyToolsListChanged notifier) $ \bridge ->
     MCP.runMcpServerStdioWithConfig
       MCP.defaultStdioConfig { MCP.stdioNotifications = Just source }
       serverInfo (handlers duration bridge)
 
-serveHttp :: Discovery -> Policy -> Duration -> Http -> IO ()
-serveHttp settings policy duration http = do
+serveHttp :: Discovery -> Duration -> Http -> IO ()
+serveHttp settings duration http = do
   (notifier, source) <- MCP.newMcpNotifier
-  Bridge.withBridge settings policy (MCP.notifyToolsListChanged notifier) $ \bridge ->
+  Bridge.withBridge settings (MCP.notifyToolsListChanged notifier) $ \bridge ->
     runHttp http $ \origins auth ->
       MCP.mcpApplication
         MCP.defaultHttpConfig { MCP.httpAllowedOrigins = Just origins
@@ -37,7 +36,7 @@ serveHttp settings policy duration http = do
 
 serverInfo :: MCP.McpServerInfo
 serverInfo = MCP.McpServerInfo "codex-mcp" version $
-  "Controls threads on the local Codex Managed Daemon. Check the thread for turn progress. "
+  "Controls threads on the local Codex Managed Daemon under its configured execution controls. "
   <> "Respond to approvals and input prompts in an official Codex client."
 
 handlers :: Duration -> Bridge.Bridge -> MCP.McpServerHandlers
@@ -49,9 +48,9 @@ handlers duration bridge = MCP.noHandlers { MCP.tools = Just (list, call) }
         KM.fromList [(Key.fromText key, value) | (key, value) <- Map.toList arguments]
       pure $ case result of
         Left Bridge.Unavailable -> succeeded (MCP.toolError "Codex is disconnected. This request was not sent.")
-        Left (Bridge.AuthorizationFailed (UnknownTool unknown)) -> Left (MCP.UnknownTool unknown)
-        Left (Bridge.AuthorizationFailed (InvalidArguments message)) -> Left (MCP.InvalidParams message)
-        Left (Bridge.AuthorizationFailed ValidationExhausted) -> Left (MCP.InvalidParams "Schema validation exceeded its work limit.")
+        Left (Bridge.AdmissionFailed (UnknownTool unknown)) -> Left (MCP.UnknownTool unknown)
+        Left (Bridge.AdmissionFailed (InvalidArguments message)) -> Left (MCP.InvalidParams message)
+        Left (Bridge.AdmissionFailed ValidationExhausted) -> Left (MCP.InvalidParams "Schema validation exceeded its work limit.")
         Right (Responded value) -> succeeded (resultValue value)
         Right (Rejected err) -> succeeded ((resultValue (toJSON err)) { MCP.toolResultIsError = True })
         Right (NotDispatched reason) -> succeeded $ MCP.toolError $

@@ -3,7 +3,6 @@ module Main (main) where
 import Control.Exception (IOException, displayException, try)
 import Data.Aeson
 import qualified Data.ByteString.Lazy.Char8 as BL
-import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Bridge
 import Config
@@ -13,10 +12,9 @@ import Options.Applicative
 import Schema (catalogReport)
 import SchemaDocument (loadDocuments)
 import System.Exit (die)
-import ToolPolicy
 
-data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource Policy
-data ServeConfig = ServeConfig Discovery Policy Transport Duration
+data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource
+data ServeConfig = ServeConfig Discovery Transport Duration
 data Transport = Stdio | Http Mcp.Http
 data SchemaSource = LocalBundle FilePath | LiveDaemon Discovery
 
@@ -30,16 +28,16 @@ main = do
 run :: Command -> IO ()
 run (Status settings) =
   Bridge.inspect settings (BL.putStrLn . encode . daemonJson)
-run (ListSchema source policy) = case source of
+run (ListSchema source) = case source of
   LocalBundle directory -> do
     documents <- loadDocuments directory
-    entries <- either (ioError . userError) pure (catalogReport policy documents)
+    entries <- either (ioError . userError) pure (catalogReport documents)
     BL.putStrLn (encode entries)
   LiveDaemon settings -> Bridge.inspect settings $ \daemon ->
-    withSchemaDocuments settings daemon (catalogReport policy) >>= BL.putStrLn . encode
-run (Serve (ServeConfig settings policy transport duration)) = case transport of
-  Stdio -> Mcp.serveStdio settings policy duration
-  Http http -> Mcp.serveHttp settings policy duration http
+    withSchemaDocuments settings daemon catalogReport >>= BL.putStrLn . encode
+run (Serve (ServeConfig settings transport duration)) = case transport of
+  Stdio -> Mcp.serveStdio settings duration
+  Http http -> Mcp.serveHttp settings duration http
 
 commands :: Parser Command
 commands = hsubparser
@@ -50,7 +48,7 @@ commands = hsubparser
 
 schema :: Parser Command
 schema = hsubparser $ command "list" $ info
-  (helper <*> (ListSchema <$> source <*> policyParser))
+  (helper <*> (ListSchema <$> source))
   (progDesc "List RPCs and exposure decisions as JSON")
   where
     source = LocalBundle <$> path "schema-dir" "DIR" "Inspect an exported bundle without connecting"
@@ -62,7 +60,7 @@ serve = hsubparser
  <> command "http" (info (helper <*> withTransport (Http <$> http)) (progDesc "Serve Streamable HTTP"))
   )
   where
-    withTransport transport = Serve <$> (ServeConfig <$> discovery <*> policyParser <*> transport <*> timeoutOption)
+    withTransport transport = Serve <$> (ServeConfig <$> discovery <*> transport <*> timeoutOption)
     timeoutOption = option (auto >>= either readerError pure . seconds)
       (long "rpc-timeout" <> metavar "SECONDS" <> value defaultTimeout <> help "RPC response deadline (default 30 seconds)")
     http = Mcp.Http <$> endpoint
@@ -82,22 +80,6 @@ discovery = Discovery
   <*> optional (path "managed-codex" "PATH" "Override the schema generator binary")
   <*> optional (path "codex-socket" "PATH" "Connect to an existing Codex daemon socket")
   <*> switch (long "experimental" <> help "Include experimental Codex methods and fields")
-
-policyParser :: Parser Policy
-policyParser = Policy <$> (buildAllow <$> many allowOption)
-  <*> (Set.fromList <$> many (option readMethod (long "deny" <> metavar "RPC" <> help "Exclude an exact RPC method")))
-  where
-    allowOption = option (eitherReader readAllow)
-      (long "allow" <> metavar "RPC" <> help "Replace the default allowlist, or use '*' for every eligible method")
-    readAllow "*" = Right AllEligibleMethods
-    readAllow raw = ExplicitMethods . Set.singleton <$> methodName (T.pack raw)
-    buildAllow [] = DefaultMethods
-    buildAllow methods = foldr merge DefaultMethods methods
-    merge AllEligibleMethods _ = AllEligibleMethods
-    merge _ AllEligibleMethods = AllEligibleMethods
-    merge (ExplicitMethods a) (ExplicitMethods b) = ExplicitMethods (a <> b)
-    merge a _ = a
-    readMethod = eitherReader (methodName . T.pack)
 
 path :: String -> String -> String -> Parser FilePath
 path name label detail = strOption (long name <> metavar label <> help detail)

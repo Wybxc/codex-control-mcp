@@ -16,7 +16,7 @@ import qualified Data.ByteString.Lazy as BL
 import qualified Data.IntMap.Strict as Pending
 import Data.Text (Text)
 import MCP.Server.JsonRpc
-import Schema (AuthorizedRequest, requestParts)
+import Schema (AdmittedRequest, requestParts)
 import System.Timeout (timeout)
 
 data RpcWire = RpcWire
@@ -115,9 +115,9 @@ initialized connection = do
     writeTBQueue (outgoing connection) (SendNotification (makeNotification "initialized" Nothing) ack)
   atomically $ takeTMVar ack `orElse` (ensureConnected connection >> retry)
 
-dispatch :: Duration -> Connection -> AuthorizedRequest -> IO (Outcome Value)
-dispatch duration connection authorized =
-  uncurry (call duration connection) (requestParts authorized)
+dispatch :: Duration -> Connection -> AdmittedRequest -> IO (Outcome Value)
+dispatch duration connection admitted =
+  uncurry (call duration connection) (requestParts admitted)
 
 call :: Duration -> Connection -> Text -> Maybe Value -> IO (Outcome Value)
 call duration connection method params = mask $ \restore -> do

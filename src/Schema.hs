@@ -2,11 +2,11 @@ module Schema
   ( ExecutableTool, toolName, toolDescription, toolCodec
   , Registry, registryTools, lookupTool, compileRegistry, catalogReport
   , ParamCodec, inputSchema, decodeArguments
-  , AuthorizedRequest, CallError (..), authorize, requestParts
+  , AdmittedRequest, CallError (..), admit, requestParts
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
@@ -61,55 +61,60 @@ decodeArguments codec arguments = extract <$> validateObject (codecSchema codec)
       RequiredParams _ -> KM.lookup "params" fields
       OptionalParams _ -> KM.lookup "params" fields
 
-data AuthorizedRequest = AuthorizedRequest !MethodName !(Maybe Value)
+data AdmittedRequest = AdmittedRequest !MethodName !(Maybe Value)
 
 data CallError = UnknownTool Text | InvalidArguments Text | ValidationExhausted deriving (Eq, Show)
 
-authorize :: ExecutableTool -> Object -> Either CallError AuthorizedRequest
-authorize (ExecutableTool _ method _ codec) arguments = case decodeArguments codec arguments of
-  Valid params -> Right (AuthorizedRequest method params)
+admit :: ExecutableTool -> Object -> Either CallError AdmittedRequest
+admit (ExecutableTool _ method _ codec) arguments = case decodeArguments codec arguments of
+  Valid params -> Right (AdmittedRequest method params)
   Invalid reason -> Left (InvalidArguments reason)
   ResourceExhausted -> Left ValidationExhausted
 
-requestParts :: AuthorizedRequest -> (Text, Maybe Value)
-requestParts (AuthorizedRequest method params) = (methodText method, params)
+requestParts :: AdmittedRequest -> (Text, Maybe Value)
+requestParts (AdmittedRequest method params) = (methodText method, params)
 
-data DiscoveredMethod = DiscoveredMethod MethodName Text (Maybe Text) FilePath Object
+data DiscoveredMethod = DiscoveredMethod
+  { rpcMethod :: MethodName
+  , discoveredName :: Text
+  , rpcLocation :: FilePath
+  , rpcEnvelope :: Object
+  , methodSchemaCheck :: Either String ()
+  }
+
 data Selection = Excluded | Unsupported String | Executable ExecutableTool
 
-compileRegistry :: Policy -> Documents -> Either String Registry
-compileRegistry policy docs = do
-  methods <- selectMethods policy docs
-  Registry <$> foldM add Map.empty methods
-  where
-    add tools (_, Excluded) = Right tools
-    add _ (DiscoveredMethod method _ _ _ _, Unsupported reason) =
-      Left (T.unpack (methodText method) <> ": " <> reason)
-    add tools (_, Executable tool) = Right (Map.insert (toolName tool) tool tools)
+compileRegistry :: Documents -> Either String Registry
+compileRegistry docs = do
+  methods <- selectMethods docs
+  let tools = Map.fromList [(toolName tool, tool) | (_, Executable tool) <- methods]
+  tools `seq` pure (Registry tools)
 
-catalogReport :: Policy -> Documents -> Either String [Value]
-catalogReport policy docs = map entry . sortOn name <$> selectMethods policy docs
+catalogReport :: Documents -> Either String [Value]
+catalogReport docs = map entry . sortOn (discoveredName . fst) <$> selectMethods docs
   where
-    name (DiscoveredMethod _ tool _ _ _, _) = tool
-    entry (DiscoveredMethod method tool description _ _, outcome) =
+    entry (method, outcome) =
       let (status, summary, detail) = case outcome of
             Excluded -> ("excluded", fallback, [])
             Unsupported reason -> ("unsupported", fallback, ["reason" .= reason])
             Executable compiled -> ("executable", toolDescription compiled, [])
-          fallback = describe method description Nothing
-      in object (["name" .= tool, "method" .= method, "description" .= summary,
-                   "status" .= (status :: Text), "exposed" .= (status == "executable")] ++ detail)
+          fallback = describe method Nothing
+      in object (["name" .= discoveredName method, "method" .= rpcMethod method,
+                   "description" .= summary, "status" .= (status :: Text),
+                   "exposed" .= (status == "executable")] ++ detail)
 
-selectMethods :: Policy -> Documents -> Either String [(DiscoveredMethod, Selection)]
-selectMethods policy docs = do
+selectMethods :: Documents -> Either String [(DiscoveredMethod, Selection)]
+selectMethods docs = do
   methods <- discoverMethods docs
-  let candidates = [(method, authorizedMethod policy rpc) | method@(DiscoveredMethod rpc _ _ _ _) <- methods]
-      names = Map.fromListWith (+) [(name, 1 :: Int) | (DiscoveredMethod _ name _ _ _, True) <- candidates]
-      select (_, False) = Excluded
-      select (candidate@(DiscoveredMethod _ name _ _ _), True)
+  let candidates = [(method, Map.lookup (rpcMethod method) controlMethods) | method <- methods]
+      names = Map.fromListWith (+) [(discoveredName method, 1 :: Int) | (method, Just _) <- candidates]
+      select (_, Nothing) = Excluded
+      select (candidate, Just boundary)
         | T.length name > 128 = Unsupported "Invalid MCP tool name"
-        | Map.lookup name names /= Just 1 = Unsupported ("Tool name collides with another selected method: " <> T.unpack name)
-        | otherwise = either Unsupported Executable (compileTool docs candidate)
+        | Map.lookup name names /= Just 1 = Unsupported ("Tool name collides with another control method: " <> T.unpack name)
+        | otherwise = either Unsupported Executable (compileTool docs boundary candidate)
+        where
+          name = discoveredName candidate
   pure [(method, select candidate) | candidate@(method, _) <- candidates]
 
 discoverMethods :: Documents -> Either String [DiscoveredMethod]
@@ -121,13 +126,13 @@ discoverMethods docs = do
   forM variants $ \variant -> do
     (location, value) <- resolve docs variantFile variant
     envelope <- parseEither (withObject "RPC envelope" pure) value
-    (methodSchema, description) <- parseEither discover envelope
-    (_, methodValue) <- resolve docs location methodSchema
-    method <- parseEither (withObject "RPC method" parseMethod) methodValue >>= methodName
+    methodNode <- parseEither (\o -> o .: "properties" >>= (.: "method")) envelope
+    (_, methodValue) <- resolve docs location methodNode
+    method <- parseEither (withObject "RPC method" methodLiteral) methodValue >>= methodName
     let name = "codex_" <> T.map sanitize (methodText method)
-    pure (DiscoveredMethod method name description location envelope)
+        checkMethod = parseEither (withObject "RPC method" checkMethodShape) methodValue
+    pure (DiscoveredMethod method name location envelope checkMethod)
   where
-    discover o = (,) <$> ((o .: "properties") >>= (.: "method")) <*> o .:! "description"
     sanitize c | isAsciiLower c || isAsciiUpper c || isDigit c = toLower c
                | otherwise = '_'
 
@@ -141,30 +146,41 @@ requestVariants o = do
   when (null variants) (fail "Expected at least one RPC variant")
   pure variants
 
-compileTool :: Documents -> DiscoveredMethod -> Either String ExecutableTool
-compileTool docs (DiscoveredMethod method name description file envelope) = do
-  (identifier, params) <- parseEither requestShape envelope
+compileTool :: Documents -> ControlBoundary -> DiscoveredMethod -> Either String ExecutableTool
+compileTool docs boundary method = do
+  methodSchemaCheck method
+  (identifier, params) <- parseEither requestShape (rpcEnvelope method)
+  let close = closeSchema docs (rpcLocation method)
   forM_ identifier $ \schema -> do
-    closed <- closeSchema docs file schema
+    closed <- close schema
     unless (acceptsIntegerIds closed) (Left "Unsupported Codex request ID schema")
-  (codec, paramDescription) <- case params of
-    Nothing -> pure (NoParams, Nothing)
+  (codec, description) <- case params of
+    Nothing -> case boundary of
+      NativeControl -> pure (NoParams, Nothing)
+      RestrictedObject _ -> Left "Restricted method has no upstream parameter schema"
     Just (required, raw) -> do
-      upstream <- closeSchema docs file raw
-      let policy = parameterPolicy method
-          effective = maybe upstream (intersectPolicy upstream) policy
-          direct schema = DirectObject (maybe schema (restrictObject schema) policy)
-          codec
-            | required = maybe (RequiredParams effective) direct (asExplicitObject upstream)
-            | otherwise = OptionalParams effective
+      upstream <- close raw
+      codec <- case boundary of
+        NativeControl
+          | required -> pure (maybe (RequiredParams upstream) DirectObject (asExplicitObject upstream))
+          | otherwise -> pure (OptionalParams upstream)
+        RestrictedObject limit -> do
+          checkObjectBoundary limit upstream
+          let wrapped = RequiredParams (intersectBoundary upstream limit)
+          pure $ case asExplicitObject upstream of
+            Just objectSchema | required -> DirectObject (restrictObject objectSchema limit)
+            _ -> wrapped
       pure (codec, schemaDescription upstream)
-  pure (ExecutableTool name method (describe method description paramDescription) codec)
+  pure (ExecutableTool (discoveredName method) (rpcMethod method) (describe method description) codec)
 
-describe :: MethodName -> Maybe Text -> Maybe Text -> Text
-describe method description params =
-  fromMaybe ("Call the Codex App Server method " <> methodText method <> ".")
-    (nonblank description <|> nonblank params)
+describe :: DiscoveredMethod -> Maybe Text -> Text
+describe method params =
+  fromMaybe ("Call the Codex App Server method " <> methodText (rpcMethod method) <> ".")
+    (nonblank envelope <|> nonblank params)
   where
+    envelope = case KM.lookup "description" (rpcEnvelope method) of
+      Just (String description) -> Just description
+      _ -> Nothing
     nonblank = (>>= \t -> if T.null (T.strip t) then Nothing else Just t)
 
 requestShape :: Object -> Parser (Maybe Value, Maybe (Bool, Value))
@@ -190,10 +206,13 @@ expectType :: Text -> Object -> Parser ()
 expectType expected o = forM_ (KM.lookup "type" o) $ \declared ->
   unless (declared == String expected) (fail ("Expected schema type " <> T.unpack expected))
 
-parseMethod :: Object -> Parser Text
-parseMethod o = do
+checkMethodShape :: Object -> Parser ()
+checkMethodShape o = do
   onlyFields ["type", "title", "description", "$comment", "const", "enum"] o
   expectType "string" o
+
+methodLiteral :: Object -> Parser Text
+methodLiteral o =
   case (KM.lookup "const" o, KM.lookup "enum" o) of
     (Just value, Nothing) -> parseJSON value
     (Nothing, Just values) -> do

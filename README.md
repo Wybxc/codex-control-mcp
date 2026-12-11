@@ -43,7 +43,7 @@ Configure a private tunnel for the intended Platform organization and ChatGPT wo
 tunnel-client run \
   --control-plane.tunnel-id=tunnel_YOUR_ID \
   --control-plane.api-key=file:/private/runtime/openai-tunnel.key \
-  --mcp.command='/usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/codex /absolute/path/codex-mcp serve stdio --codex /absolute/path/codex --allow thread/goal/get'
+  --mcp.command='/usr/bin/env -i PATH=/usr/bin:/bin HOME=/home/codex /absolute/path/codex-mcp serve stdio --codex /absolute/path/codex'
 ```
 
 Adjust `HOME` and the executable paths to match the host. Include `CODEX_HOME` in the clean environment when using a non-default daemon installation. Use a single active tunnel client for a stdio binding. In ChatGPT, add the custom MCP server with the tunnel connection and test `codex_thread_goal_get` on a known test thread.
@@ -54,7 +54,7 @@ Run Streamable HTTP on an owner-only Unix socket. Run `cloudflared` with access 
 
 ```sh
 mkdir -m 700 /private/runtime/codex-mcp
-codex-mcp serve http --socket /private/runtime/codex-mcp/mcp.sock --allow thread/goal/get
+codex-mcp serve http --socket /private/runtime/codex-mcp/mcp.sock
 ```
 
 Example ingress for a locally managed tunnel. Replace the hostname, Access team, and audience with the test application's settings.
@@ -84,24 +84,24 @@ codex-mcp serve http --port 8765 --token-file /private/runtime/codex-mcp/bridge.
 
 TCP defaults to `127.0.0.1:8765` and requires the token on MCP requests. Use `--host ::1` for IPv6. The MCP endpoint path is `/mcp`. For an intentional browser-based client, allow its exact origin with `--allow-origin`.
 
-## Tools and access policy
+## Control tools
 
-The default policy exposes common thread, goal, and turn methods. Repeat `--allow RPC` to replace the default list. `--allow '*'` selects all methods reviewed as eligible. `--deny RPC` excludes a method from either list. Use exact RPC names from `schema list`.
+The bridge provides a built-in set of thread, goal, turn, project, and model controls. An authenticated client can use every available control on that bridge. Legacy `--allow` and `--deny` options are rejected. Review the `schema list` output and the gateway's audience when migrating an installation that previously exposed only a subset.
 
-```sh
-codex-mcp serve stdio --allow thread/list --allow thread/goal/get
-```
+Unknown methods are excluded. A control with an incompatible schema is disabled individually and `schema list` reports the reason. The bridge rejects an unreadable protocol description or a daemon and schema generator version mismatch before activating a connection.
 
-The bridge applies the fixed method policy before compiling tool schemas. The executable registry contains only selected methods. The `schema list` command reports excluded methods without compiling their parameter schemas. An unsupported selected method prevents the bridge from activating that catalog. Direct shell, filesystem, configuration, account administration, and approval RPCs are outside the eligible set.
-
-Thread and turn creation use the daemon's existing execution settings. The bridge rejects per-call overrides for permissions, sandbox, workspace roots, provider, and other execution-context fields. Turn tools accept text input. Published schemas use `allOf` to preserve both upstream and policy constraints. The bridge validates each call against the registry paired with its verified connection and sends the exact method and parameters captured in the authorized request.
+Use `projectId` to associate a new thread with an existing Codex project when the daemon supports projects. Thread creation and turn start support model selection through the configured provider. Turn start also supports reasoning effort and structured output. Create a thread in an official Codex client when you need a different working directory. The reviewed Codex 0.175.0 implementation can persist project trust when a caller supplies a working directory, so the bridge keeps that setting out of thread creation and uses the daemon's existing workspace settings. [Codex thread creation and project trust](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_processor.rs#L1439-L1512) · [Codex turn settings](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/turn_processor.rs#L703-L741)
 
 1. Find a thread ID with `codex_thread_list`. Use `codex_thread_start` to create a thread or `codex_thread_resume` to load an existing one.
-2. Read a goal with `codex_thread_goal_get`. For a user-authorized change, call `codex_thread_goal_set` with the origin specified by the current schema. Codex 0.174.0 uses `origin: "user"`.
+2. Read a goal with `codex_thread_goal_get`. Goal mutations through the bridge may omit `origin` or supply `"automatic"` where the daemon supports it. Use an official Codex client for changes that need to be recorded as an explicit user action. [Codex goal provenance](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/src/request_processors/thread_goal_processor.rs#L183-L195)
 3. Save the turn ID returned by `codex_turn_start`. Use `codex_turn_steer` to steer a running turn and `codex_turn_interrupt` to stop it. Use `codex_thread_turns_list` or an official client to check progress.
 4. With official Remote Control paired, open the same thread in ChatGPT. Handle approvals and input requests in an official client subscribed to that thread.
 
 ## Security boundary
+
+The gateway or local transport controls who can reach the bridge. The bridge checks that a request matches a built-in control, the daemon's schema, and any additional parameter restrictions. It sends the exact method and parameters captured at admission. Sandbox enforcement, approvals, permission profiles, and managed requirements remain with Codex. Schema compatibility checks describe the interface. The safety semantics of each native control depend on Codex's upstream contract.
+
+The bridge excludes direct shell and filesystem RPCs, permission and approval changes, privileged instruction and history injection, and account or Remote Control administration. Turn tools accept user text without interpreting its content as a safety or approval decision. Handle approvals and input requests in an official client.
 
 Keep bearer files, tunnel secrets, sockets, and daemon state outside task workspaces. The bridge passes a small allowlist of discovery variables to Codex CLI children. Dedicated tunnel and bridge credentials stay out of that environment. HTTP identity headers supplied by callers confer no authorization. TCP connections require a bearer token. Unix HTTP relies on operating-system access to the owner-only socket directory.
 
@@ -113,10 +113,10 @@ The bridge admits up to 32 pending daemon calls per connection and bounds the se
 
 The compiler supports a Draft 7 profile for Codex bundles. It handles boolean schemas, JSON types, literals, enumeration, `allOf`, `anyOf`, `oneOf`, `not`, object properties, homogeneous array items, and numeric and size bounds. Bundle-local JSON Pointers support recursive and relative cross-file references. The compiler closes reachable references for selected tools and rejects unsupported constraints and scope-changing keywords. Draft 7 reference siblings are ignored and formats are annotations. Request IDs support a plain integer or number schema, including the Codex union with strings. The same schema representation drives rendering and validation. Validation reports resource exhaustion separately from a constraint violation.
 
-Calls with no parameters use an empty object. Required parameters pass through directly when the root schema explicitly declares `type: "object"`, including through a short reference chain. Other required parameters and all optional parameters use the `params` field. An omitted field remains distinct from an explicit null.
+Parameterless native calls use an empty object. Required objects pass through directly when the root explicitly declares `type: "object"`, including through a short reference chain. Other parameters use the `params` field. Restricted controls always require an object, even when the upstream schema permits omission or null. Published schemas preserve the intersection of upstream and built-in rules. Native optional parameters preserve the distinction between omission and explicit null.
 
 The MCP SDK supplies transports and JSON-RPC message types. Warp serves the WAI application on TCP or a pre-bound Unix socket, and `wai-extra` enforces the body limit. A nonblocking STM admission check caps active HTTP requests. The reviewed `json-rpc` runtime exposes disconnects without tracking whether the writer claimed a request, so the bridge tracks that transition in STM. `network-uri` resolves bundle-relative URIs. The reviewed JSON Pointer and schema packages have incompatible dependency bounds or target other schema drafts. [WAI request size limit](https://hackage.haskell.org/package/wai-extra/docs/Network-Wai-Middleware-RequestSizeLimit.html) · [JSON-RPC](https://hackage.haskell.org/package/json-rpc) · [JSON Pointer](https://hackage.haskell.org/package/json-pointer-aeson) · [Draft 4 validator](https://hackage.haskell.org/package/hjsonschema) · [2020-12 validator](https://hackage.haskell.org/package/jsonschema)
 
-On reconnect, the bridge checks the daemon's reported version against the configured schema generator and refreshes the catalog when the generator identity changes. Each connection has new request state. A request can be canceled before the writer claims it. After claim, a timeout or disconnect can leave the outcome unknown. The bridge never replays a request from a previous connection. Use `codex_turn_interrupt` to stop a turn, and check the thread before retrying an operation whose outcome is unknown.
+On reconnect, the bridge checks the daemon's reported version against the configured schema generator and refreshes the catalog when the generator identity changes. It emits `notifications/tools/list_changed` when the executable catalog changes. Each connection has new request state. A request can be canceled before the writer claims it. After claim, a timeout or disconnect can leave the outcome unknown. The bridge never replays a request from a previous connection. Use `codex_turn_interrupt` to stop a turn, and check the thread before retrying an operation whose outcome is unknown.
 
-`cabal build all` and `cabal test all` provide local verification. The tests exercise references, schema and codec properties, policy, concurrent replies, timeout and cancellation, capacity, and disconnect cleanup using a simulated wire. For a deployment smoke test, read a disposable thread's goal through each configured transport.
+`cabal build all` and `cabal test all` provide local verification. The tests exercise schema and codec properties, parameter admission, tool compatibility, and RPC delivery and concurrency on a simulated wire. To review an upgrade offline, export its schemas and run `codex-mcp schema list --schema-dir ./schemas`.

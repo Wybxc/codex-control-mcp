@@ -1,13 +1,13 @@
 module ToolPolicy
   ( MethodName, methodName, methodText
-  , AllowPolicy (..), Policy (..), authorizedMethod, parameterPolicy
+  , ControlBoundary (..), controlMethods
   ) where
 
 import Data.Aeson (Value (..), ToJSON (..))
 import qualified Data.Aeson.KeyMap as KM
 import Data.Char (isSpace, isControl)
-import Data.Set (Set)
-import qualified Data.Set as Set
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import SchemaDocument (LocalSchema, anyValue, literal, arrayOf, closedObject)
@@ -27,53 +27,33 @@ methodName name
       Left "Expected an exact RPC method name"
   | otherwise = Right (MethodName name)
 
-data AllowPolicy = DefaultMethods | ExplicitMethods (Set MethodName) | AllEligibleMethods
-  deriving (Eq, Show)
+data ControlBoundary = NativeControl | RestrictedObject LocalSchema
 
-data Policy = Policy
-  { allow :: AllowPolicy
-  , deny :: Set MethodName
-  } deriving (Eq, Show)
-
-authorizedMethod :: Policy -> MethodName -> Bool
-authorizedMethod policy name =
-  Set.member name eligible && Set.notMember name (deny policy) && case allow policy of
-    DefaultMethods -> Set.member name defaultMethods
-    ExplicitMethods selection -> Set.member name selection
-    AllEligibleMethods -> True
-
-defaultMethods :: Set MethodName
-defaultMethods = methods
-  [ "thread/list", "thread/read", "thread/start", "thread/resume"
-  , "thread/goal/get", "thread/goal/set", "thread/goal/clear"
-  , "thread/turns/list", "turn/start", "turn/steer", "turn/interrupt"
-  ]
-
--- Each method's capability must be reviewed before it can be exposed. Direct
--- shell, filesystem, config, identity, and approval endpoints remain outside
--- the bridge regardless of which tools the current Codex binary describes.
-eligible :: Set MethodName
-eligible = defaultMethods <> methods
-  [ "thread/name/set", "thread/archive", "thread/unarchive"
-  , "thread/loaded/list", "thread/items/list", "thread/items/read"
+-- This table follows the native Codex control contracts. Keep execution
+-- settings, history, callbacks and identity management outside the bridge.
+controlMethods :: Map MethodName ControlBoundary
+controlMethods = Map.fromList $ map (\name -> (MethodName name, NativeControl))
+  [ "thread/list", "thread/read", "thread/loaded/list"
+  , "thread/turns/list", "thread/items/list", "thread/items/read"
   , "project/list", "project/read", "model/list"
+  , "thread/name/set", "thread/archive", "thread/unarchive"
+  , "thread/goal/get", "turn/interrupt"
+  ] ++ map (\(name, boundary) -> (MethodName name, RestrictedObject boundary))
+  -- Explicit cwd can persist project trust on the native start path.
+  -- projectId associates an existing project; model uses the native provider.
+  [ ("thread/start", fields ["ephemeral", "projectId", "model"] [])
+  , ("thread/resume", fields ["threadId", "excludeTurns", "initialTurnsPage"] [])
+  , ("turn/start", fields ["threadId", "clientUserMessageId", "model", "effort", "outputSchema"] [("input", textInput)])
+  , ("turn/steer", fields ["threadId", "expectedTurnId", "clientUserMessageId"] [("input", textInput)])
+  -- The native user origin records explicit human action. Forward only
+  -- automatic provenance (or absence) through this shared endpoint.
+  , ("thread/goal/set", fields ["threadId", "objective", "status", "tokenBudget"] [("origin", automatic)])
+  , ("thread/goal/clear", fields ["threadId"] [("origin", automatic)])
   ]
-
-methods :: [Text] -> Set MethodName
-methods = Set.fromList . map MethodName
-
--- Unlisted fields can change the daemon's execution context. The compiler
--- intersects these restrictions with the Codex schema for both clients.
-parameterPolicy :: MethodName -> Maybe LocalSchema
-parameterPolicy (MethodName name) = case name of
-  "thread/start" -> fields ["ephemeral"] []
-  "thread/resume" -> fields ["threadId", "excludeTurns", "initialTurnsPage"] []
-  "turn/start" -> fields ["threadId", "clientUserMessageId", "effort", "outputSchema"] [("input", textInput)]
-  "turn/steer" -> fields ["threadId", "expectedTurnId", "clientUserMessageId"] [("input", textInput)]
-  _ -> Nothing
   where
     fields names constrained =
-      Just (closedObject (KM.fromList ([(key, anyValue) | key <- names] ++ constrained)) [])
+      closedObject (KM.fromList ([(key, anyValue) | key <- names] ++ constrained)) []
+    automatic = literal (String "automatic")
     textInput = arrayOf $ closedObject
       (KM.fromList [("type", literal (String "text")), ("text", anyValue), ("text_elements", anyValue)])
       ["type"]
