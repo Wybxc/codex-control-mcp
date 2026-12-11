@@ -98,146 +98,126 @@ parseBudget key fallback fields = do
   pure (WaitBudget millis)
 
 type Live = (Connection, Registry)
-
 data WaitStep = Delivered Value | Reconnect
+data ObservationSnapshot = ObservationSnapshot { facts :: !Knowledge, live :: !(Maybe TurnView) }
 
--- The ACK and any observations retained while waiting are execution facts.
--- A closed generation loses its live signals, even when those facts survive.
-waitForTurn :: Duration -> STM (Maybe Live) -> Maybe Live -> Maybe TurnView -> TurnKey -> WaitBudget -> IO Value
+connected :: ObservationSnapshot -> Bool
+connected = maybe False (\view -> nativeEventsSeen view || hasStatus (knowledgeOf view)) . live
+
+-- Retain only knowledge when changing generations. Signal summaries are
+-- read solely from the open connection to which they belong.
+waitForTurn :: Duration -> STM (Maybe Live) -> Maybe Live -> Knowledge -> TurnKey -> WaitBudget -> IO Value
 waitForTurn duration current initial acknowledged key (WaitBudget millis) = do
   retained <- newTVarIO acknowledged
   lastDiagnostic <- newTVarIO Nothing
-  if millis == 0 || (acknowledged >>= observationReady) == Just FinishedWaiting
+  if millis == 0 || observationReady acknowledged Nothing == Just FinishedWaiting
     then atomically $ do
-      live <- maybe current (pure . Just) initial
-      value <- snapshot retained live
-      pure (renderSnapshot value)
+      present <- maybe current (pure . Just) initial
+      snap <- snapshot retained present
+      let outcome = fromMaybe (if connected snap then Snapshot else ObservationLost) (ready snap)
+      pure (render outcome snap (if connected snap then Nothing else Just "Live observation is unavailable. Use a positive timeoutMs to look for native history."))
     else do
       result <- timeout (millis * 1000) (maybe (reconnect retained lastDiagnostic) (observe retained lastDiagnostic) initial)
-      case result of
-        Just value -> pure value
-        Nothing -> atomically $ do
-          live <- current
-          (observation, view) <- snapshot retained live
-          detail <- readTVar lastDiagnostic
-          let ready = view >>= observationReady
-              (outcome, explanation) = case (observation, ready) of
-                (_, Just FinishedWaiting) -> (FinishedWaiting, Nothing)
-                (Observing, Just NeedsAttention) -> (NeedsAttention, Nothing)
-                (Observing, _) | maybe False needsAnswer view ->
-                  (WaitTimedOut, Just "Codex finished, and a final answer was not observed within the wait budget.")
-                (Observing, _) -> (WaitTimedOut, Just "The turn may still be running. Wait again or open it in Codex.")
-                _ -> (ObservationLost, detail <|> Just "The live observation or matching native history is unavailable.")
-          pure (renderTurn key outcome observation view explanation)
+      maybe (finalSnapshot retained lastDiagnostic) pure result
   where
     TurnKey thread target = key
-    stronger previous next = case (previous, next) of
-      (Just prior, Just now)
-        | isFinished prior && not (isFinished now) -> previous
-        | hasAnswer prior && not (hasAnswer now) -> previous
-        | hasRealtimeAnswer prior && not (hasRealtimeAnswer now) -> previous
-        | isFinished prior && not (needsAnswer prior) && needsAnswer now -> previous
-        | hasStatus prior && not (hasStatus now) -> previous
-      _ -> next <|> previous
+    ready snap = observationReady (facts snap) (live snap)
 
-    snapshot retained live = do
-      previous <- readTVar retained
-      case live of
+    snapshot retained present = do
+      prior <- readTVar retained
+      case present of
         Just (connection, _) -> do
           view <- readTurn (turnObserver connection) key
           open <- connectionOpen connection
-          let currentObservation = open && maybe False (\v -> hasStatus v || nativeEventsSeen v) view
-          pure (if currentObservation then Observing else Lost, stronger previous view)
-        Nothing -> pure (Lost, previous)
+          let known = maybe prior (mergeKnowledge prior . knowledgeOf) view
+          pure (ObservationSnapshot known (if open then view else Nothing))
+        Nothing -> pure (ObservationSnapshot prior Nothing)
 
-    renderSnapshot (observation, view) =
-      let ready = view >>= observationReady
-          outcome = case (observation, ready) of
-            (_, Just FinishedWaiting) -> FinishedWaiting
-            (Observing, _) -> fromMaybe Snapshot ready
-            (Lost, _) -> ObservationLost
-          message = if observation == Lost
-            then Just "Live observation is unavailable. A positive timeoutMs can look for native history."
-            else Nothing
-      in renderTurn key outcome observation view message
+    render outcome snap =
+      renderTurn key outcome (if connected snap then Observing else Lost) (facts snap) (live snap)
+
+    finalSnapshot retained diagnostic = atomically $ do
+      snap <- current >>= snapshot retained
+      reason <- readTVar diagnostic
+      let (outcome, explanation) = case ready snap of
+            Just result -> (result, Nothing)
+            Nothing
+              | not (connected snap) -> (ObservationLost, reason <|> Just "The live observation or matching native history is unavailable.")
+              | needsAnswer (facts snap) -> (WaitTimedOut, Just "Codex finished, and a final answer was not observed within the wait budget.")
+              | otherwise -> (WaitTimedOut, Just "The turn may still be running. Wait again or open it in Codex.")
+      pure (render outcome snap explanation)
 
     reconnect retained diagnostic = do
-      live <- atomically (current >>= maybe retry pure)
-      observe retained diagnostic live
+      present <- atomically (current >>= maybe retry pure)
+      observe retained diagnostic present
 
-    observe retained diagnostic (connection, registry) = do
+    observe retained diagnostic present@(connection, registry) = do
       let observer = turnObserver connection
-          latest = readTurn observer key
+          state = snapshot retained (Just present)
           preserve = atomically $ do
-            view <- latest
-            modifyTVar' retained (\previous -> stronger previous view)
+            snap <- state
+            writeTVar retained (facts snap)
           disconnected = connectionOpen connection >>= check . not
-          report status view = do
-            open <- atomically (connectionOpen connection)
-            let observation = if open then Observing else Lost
-            let outcome = if not open && status == NeedsAttention then ObservationLost else status
-            pure (Delivered (renderTurn key outcome observation (Just view) Nothing))
-          ready = do
-            view <- latest >>= maybe retry pure
-            outcome <- maybe retry pure (observationReady view)
-            pure (report outcome view)
-          awaitNative = atomically (ready `orElse` (pure Reconnect <$ disconnected)) >>= id
+          finish snap result = Delivered (render result snap Nothing)
+          readyResult = do
+            snap <- state
+            outcome <- maybe retry pure (ready snap)
+            pure (finish snap outcome)
+          awaitNative = atomically (readyResult `orElse` (Reconnect <$ disconnected))
           awaitOr delay continuation = do
             timer <- registerDelay delay
-            atomically (ready `orElse` (pure Reconnect <$ disconnected)
+            atomically ((pure <$> readyResult) `orElse` (pure Reconnect <$ disconnected)
                         `orElse` (continuation <$ (readTVar timer >>= check))) >>= id
-          lost explanation = do
-            (_, view) <- atomically (snapshot retained (Just (connection, registry)))
-            pure (Delivered (renderTurn key ObservationLost Lost view (Just explanation)))
-          savedHistory sweep = do
+          lost why = do
+            snap <- atomically state
+            pure (Delivered (render ObservationLost (ObservationSnapshot (facts snap) Nothing) (Just why)))
+          remember why = atomically (writeTVar diagnostic (Just why))
+          hasLiveEvents = maybe False nativeEventsSeen . live
+          recover sweep = do
             open <- atomically (connectionOpen connection)
             if not open then pure Reconnect else do
               result <- fetchHistory duration connection registry thread target sweep
               case result of
                 Found turn -> do
                   atomically (mergeSnapshot observer key turn)
-                  view <- atomically latest
-                  if maybe False needsAnswer view then awaitNative else again
+                  snap <- atomically state
+                  if needsAnswer (facts snap) then awaitNative else again
                 HistoryUnavailable why -> do
-                  atomically (writeTVar diagnostic (Just why))
-                  view <- atomically latest
-                  if maybe False hasStatus view then awaitNative else lost why
+                  remember why
+                  snap <- atomically state
+                  if connected snap then awaitNative else lost why
                 SearchMiss why -> do
-                  atomically (writeTVar diagnostic (Just why))
-                  view <- atomically latest
-                  previous <- readTVarIO retained
-                  if maybe False nativeEventsSeen view then awaitNative
-                  else if sweep == RecentPages && not (maybe False hasStatus (stronger previous view))
-                    then lost why
-                    else again
+                  remember why
+                  snap <- atomically state
+                  if hasLiveEvents snap then awaitNative
+                  else if hasStatus (facts snap) then again else lost why
                 HorizonExceeded why -> do
-                  atomically (writeTVar diagnostic (Just why))
-                  view <- atomically latest
-                  if maybe False nativeEventsSeen view then awaitNative else lost why
+                  remember why
+                  snap <- atomically state
+                  if hasLiveEvents snap then awaitNative else lost why
                 TryHistoryAgain -> again
           again = do
-            view <- atomically latest
-            let pause = if maybe False nativeEventsSeen view then 4000000 else 1250000
-            awaitOr pause (savedHistory FirstPage)
+            snap <- atomically state
+            awaitOr (if hasLiveEvents snap then 4000000 else 1250000) (recover FirstPage)
           run = do
-            view <- atomically latest
-            case view of
-              Just prior | Just result <- observationReady prior -> report result prior
-                         | needsAnswer prior -> awaitOr 200000 (savedHistory RecentPages)
-                         | nativeEventsSeen prior -> awaitOr 4000000 (savedHistory RecentPages)
-                         | hasStatus prior -> awaitOr 1250000 (savedHistory RecentPages)
-              _ -> savedHistory RecentPages
-      before <- atomically latest
-      result <- case before of
-        Just view | observationReady view == Just FinishedWaiting -> Just <$> report FinishedWaiting view
+            snap <- atomically state
+            case ready snap of
+              Just result -> pure (finish snap result)
+              Nothing
+                | needsAnswer (facts snap) && connected snap -> awaitOr 200000 (recover RecentPages)
+                | hasLiveEvents snap -> awaitOr 4000000 (recover RecentPages)
+                | connected snap -> awaitOr 1250000 (recover RecentPages)
+                | otherwise -> recover RecentPages
+      before <- atomically state
+      result <- case ready before of
+        Just FinishedWaiting -> pure (Just (finish before FinishedWaiting))
         _ -> watchTurn observer key (run `finally` preserve)
       case result of
         Just (Delivered value) -> pure value
         Just Reconnect -> reconnect retained diagnostic
         Nothing -> do
-          (observation, view) <- atomically (snapshot retained (Just (connection, registry)))
-          pure (renderTurn key CapacityReached observation view
-            (Just "The bridge's active observation capacity is full. Wait again after an active observation ends."))
+          snap <- atomically state
+          pure (render CapacityReached snap (Just "The bridge's observation capacity is in use by submissions or waiters."))
 
 data Sweep = RecentPages | FirstPage deriving (Eq)
 data History = Found NativeTurn | HistoryUnavailable Text | SearchMiss Text | HorizonExceeded Text | TryHistoryAgain

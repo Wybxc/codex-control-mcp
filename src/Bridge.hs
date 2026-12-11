@@ -156,7 +156,7 @@ callTool duration (Bridge state) name arguments
       Left reason -> pure (Left (AdmissionFailed reason))
       Right (budget, key) -> do
         initial <- atomically currentConnection
-        Right . CallResult Nothing . Responded <$> Turn.waitForTurn duration currentConnection initial Nothing key budget
+        Right . CallResult Nothing . Responded <$> Turn.waitForTurn duration currentConnection initial emptyKnowledge key budget
   | otherwise = do
       current <- atomically (awaitReady state)
       case current of
@@ -187,7 +187,7 @@ callTool duration (Bridge state) name arguments
               Just (Right (Right (turn, acknowledged))) ->
                 let key = TurnKey thread (nativeTurnId turn) in
                 Right . CallResult Nothing . Responded <$>
-                  Turn.waitForTurn duration currentConnection (Just (connection, registry)) (Just acknowledged) key budget
+                  Turn.waitForTurn duration currentConnection (Just (connection, registry)) acknowledged key budget
           traverseSubmission thread submission result = case result of
             Responded value -> case parseStartedTurn value of
               Nothing -> pure (Left (UnexpectedReply (Just thread)
