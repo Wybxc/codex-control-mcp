@@ -2,6 +2,8 @@ cabal-version: 3.0
 name: codex-mcp
 version: 0.1.0.0
 synopsis: MCP bridge for the Codex Managed App Server
+license: Apache-2.0
+license-file: LICENSE
 build-type: Simple
 extra-doc-files: README.md
 extra-source-files:
