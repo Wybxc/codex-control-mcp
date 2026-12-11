@@ -76,9 +76,12 @@ application runtime authorize = do
             Right (JsonRpcMessageResponse _) -> respond status400 RequestIdNull (Left (rpcError (-32600) "Unexpected client response"))
             Right (JsonRpcMessageNotification note)
               | identify (notificationMethod note) (notificationParams note) ->
-                  case modernValidation (notificationMethod note) (notificationParams note) of
-                    Left err -> respond status400 RequestIdNull (Left err)
-                    Right () -> send (empty status202 [])
+                  -- Modern Streamable HTTP cancels by closing the request's SSE stream.
+                  if notificationMethod note == "notifications/cancelled"
+                    then send (empty status400 [])
+                    else case modernValidation (notificationMethod note) (notificationParams note) of
+                      Left err -> respond status400 RequestIdNull (Left err)
+                      Right () -> send (empty status202 [])
               | otherwise -> legacySession principal $ \(Session _ _ peer ready _ _) -> do
                   if notificationMethod note == "notifications/initialized" && not (initializedNote note)
                     then send (empty status400 [])

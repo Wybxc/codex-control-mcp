@@ -8,9 +8,11 @@ import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
+import qualified Data.Text as T
 import Data.Time.Clock (getCurrentTime)
 import qualified Rpc
 import JsonRpc
@@ -31,6 +33,9 @@ tests = testGroup "events"
   , testCase "native schemas gate explicit projections and nested fields never leak" projection
   , testCase "attention reenters after an edge clears or a new request arrives" attention
   , testCase "signed verification, idempotence, filtering, retry and restart" lifecycle
+  , testCase "queued losses preserve attention edges and connection generations" generationEdges
+  , testCase "a slow callback leaves other subscriptions and events available" callbackIsolation
+  , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
   , testCase "Standard Webhooks signature and callback address policy" webhook
   ]
 
@@ -45,11 +50,21 @@ fifo = atomically (do
 
 fixture :: Value
 fixture = object ["oneOf" .= [variant "turn/completed" validTurn, variant "turn/started" validTurn,
-                             variant "private/tokenDelta" (object ["type" .= String "object"])]]
+                             variant "private/tokenDelta" (object ["type" .= String "object"]),
+                             variant "thread/status/changed" status,
+                             variant "item/completed" item]]
   where
     variant name schema = object ["properties" .= object ["method" .= object ["const" .= (name :: Text)], "params" .= schema]]
     required names properties = object ["type" .= String "object", "required" .= (names :: [Text]), "properties" .= object properties]
     string = object ["type" .= String "string"]
+    enum values = object ["enum" .= (values :: [Text])]
+    status = required ["threadId", "status"] ["threadId" .= string, "status" .= required ["type"]
+      ["type" .= enum ["active","idle"], "activeFlags" .= object
+        ["type" .= String "array", "items" .= enum ["waitingOnApproval","waitingOnUserInput"]]]]
+    item = required ["threadId", "turnId", "item"] ["threadId" .= string, "turnId" .= string, "item" .=
+      object ["oneOf" .= [variantItem "commandExecution" string, variantItem "fileChange" (object ["type" .= String "number"])]]]
+    variantItem label ident = required ["type", "id"] ["type" .= enum [label], "id" .= ident,
+      "secret" .= object ["type" .= String "string", "pattern" .= String ".*"]]
     validTurn = required ["threadId", "turn"] ["threadId" .= string, "turn" .= required ["id", "status"]
       ["id" .= string, "status" .= object ["enum" .= (["inProgress", "completed", "interrupted", "failed"] :: [Text])]]]
 
@@ -61,7 +76,7 @@ withCatalog run = withSystemTempDirectory "codex-events-test" $ \dir -> do
 
 projection :: IO ()
 projection = withCatalog $ \dir catalog -> do
-  Codex.compatible catalog @?= Set.fromList [Codex.Started, Codex.Finished]
+  Codex.compatible catalog @?= Set.fromList [Codex.Started, Codex.Finished, Codex.NeedsAttention, Codex.Progress]
   let payload = object ["threadId" .= String "thread-1", "turn" .= object
         ["id" .= String "turn-1", "status" .= String "completed", "items" .= [String "TOPSECRET"],
          "error" .= object ["message" .= String "TOPSECRET"]], "prompt" .= String "TOPSECRET"]
@@ -115,14 +130,12 @@ lifecycle = withCatalog $ \dir catalog -> do
       removeArgs = object (subscribeArgs ++ ["delivery" .= object destination])
       output method args runtime = MCP.dispatch runtime ctx (JsonRpcRequest (RequestIdNumber 1) method (Just args))
       activate active = do
-        signal <- MCP.newChanges
-        let sink = Events.capture active
-        atomically (Codex.setCatalog sink (Just catalog))
-        runtime <- MCP.newRuntime "event-test" "0" "" signal [Events.feature active]
-        pure (sink, runtime)
+        (push, _) <- atomically (Codex.beginCapture (Events.capture active) catalog)
+        runtime <- eventRuntime active
+        pure (push, runtime)
       pop = timeout 4000000 (atomically (readTQueue requests)) >>= maybe (fail "Expected a delivery") pure
       terminal thread turn status = Codex.Turn thread turn status
-      publish sink messages = getCurrentTime >>= \now -> atomically (mapM_ (Codex.pushSignal sink now) messages)
+      publish sink messages = getCurrentTime >>= \now -> atomically (mapM_ (sink now) messages)
   subscribed <- Events.withEvents dir (MCP.owner ctx) (receiver 503) $ \active -> do
     (sink, runtime) <- activate active
     r1 <- output "events/subscribe" addArgs runtime
@@ -147,6 +160,16 @@ lifecycle = withCatalog $ \dir catalog -> do
     publish sink [terminal "thread-1" "uncommitted-turn" "completed"]
     _ <- pop
     pure (subId r1)
+  -- Version 0.3.0.0 saved the subscription without a capability grant.
+  let path = dir </> "events.json"
+  persisted <- eitherDecodeStrict' <$> BS.readFile path
+  case persisted of
+    Right (Object state) | Just (Object entries) <- KM.lookup "subscriptions" state -> do
+      let previousVersion value = case value of
+            Object fields -> Object (KM.delete "granted" fields)
+            _ -> value
+      BL.writeFile path (encode (Object (KM.insert "subscriptions" (Object (fmap previousVersion entries)) state)))
+    _ -> fail "Expected a subscription file"
   Events.withEvents dir (MCP.owner ctx) (receiver 200) $ \active -> do
     (sink, runtime) <- activate active
     timeout 250000 (atomically (readTQueue requests)) >>= (@?= Nothing)
@@ -162,7 +185,7 @@ lifecycle = withCatalog $ \dir catalog -> do
   readTVarIO challenges >>= (@?= 1)
   where keyText = String "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"
 
-respondsWhileBlocked :: Codex.Capture -> Codex.EventCatalog -> IO ()
+respondsWhileBlocked :: Codex.Ingress -> Codex.EventCatalog -> IO ()
 respondsWhileBlocked sink catalog = do
   incoming <- newTQueueIO
   outgoing <- newTQueueIO
@@ -171,7 +194,7 @@ respondsWhileBlocked sink catalog = do
     atomically $ Rpc.setIngress connection $ \message ->
       forM_ (Codex.project catalog message) $ \signal -> do
         now <- getCurrentTime
-        atomically (Codex.pushSignal sink now signal)
+        atomically (sink now signal)
     -- Native notifications arrive while a webhook holds its network worker.
     let finished = object ["threadId" .= String "unmatched", "turn" .= object
           ["id" .= String "turn-1", "status" .= String "completed"]]
@@ -185,6 +208,119 @@ respondsWhileBlocked sink catalog = do
         _ -> fail "Expected the native request"
       wait hello >>= (@?= Rpc.Responded (object []))
   completed @?= Just ()
+
+eventRuntime :: Events.Events -> IO MCP.Runtime
+eventRuntime active = do
+  changes <- MCP.newChanges
+  MCP.newRuntime "event-test" "0" "" changes [Events.feature active]
+
+testOwner :: MCP.Owner
+testOwner = MCP.Owner "fixture-owner"
+
+subscribe :: MCP.Runtime -> Codex.EventType -> Object -> Text -> IO ()
+subscribe runtime event arguments url = do
+  let fields = object ["name" .= event, "arguments" .= arguments, "delivery" .= object
+        ["mode" .= String "webhook", "url" .= url, "secret" .= String "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"]]
+  reply <- MCP.dispatch runtime (MCP.Context MCP.Legacy testOwner) (JsonRpcRequest (RequestIdNumber 1) "events/subscribe" (Just fields))
+  assertBool "subscription accepted" (either (const False) (const True) reply)
+
+fakePost :: (Text -> Object -> IO ()) -> Webhook.Post
+fakePost receive target _ _ _ bytes = case decodeStrict' bytes :: Maybe Object of
+  Just body | Just challenge <- KM.lookup "challenge" body ->
+    pure (Right (200, BL.toStrict (encode (object ["challenge" .= challenge]))))
+  Just body -> receive (Webhook.urlText target) body >> pure (Right (200, ""))
+  _ -> pure (Left Webhook.ConnectionFailed)
+
+sendSignals :: Codex.Ingress -> [Codex.Signal] -> IO ()
+sendSignals push signals = do
+  now <- getCurrentTime
+  atomically (mapM_ (push now) signals)
+
+takeTest :: TQueue a -> IO a
+takeTest q = timeout 2000000 (atomically (readTQueue q)) >>= maybe (fail "Expected webhook delivery") pure
+
+generationEdges :: IO ()
+generationEdges = withCatalog $ \dir catalog -> do
+  notices <- newTQueueIO
+  let post = fakePost (\_ body -> atomically (writeTQueue notices body))
+      approval = Codex.Callback "thread-1" Nothing "approval" (RequestIdNumber 42)
+      flags = Codex.Flags "thread-1" ["approval"] True
+      clear = Codex.Flags "thread-1" [] True
+      fill = [Codex.Item Codex.Progress "unrelated" "turn-1" ("item-" <> T.pack (show n))
+              "commandExecution" | n <- [1 .. 260 :: Int]]
+  Events.withEvents dir testOwner post $ \active -> do
+    (first, finish) <- atomically (Codex.beginCapture (Events.capture active) catalog)
+    sendSignals first [approval, flags]
+    runtime <- eventRuntime active
+    subscribe runtime Codex.NeedsAttention KM.empty "https://callback.example.com/attention"
+    sendSignals first ([Codex.Resolved "thread-1" (RequestIdNumber 42), clear] ++ fill ++ [flags])
+    old <- takeTest notices
+    diagnostics <- Events.diagnostics active
+    assertBool "FIFO overflow was recorded" (not ("Event queue overflows since start: 0" `T.isInfixOf` diagnostics))
+    sendSignals first [approval]
+    atomically finish
+    (next, _) <- atomically (Codex.beginCapture (Events.capture active) catalog)
+    sendSignals first [Codex.Callback "stale" Nothing "approval" (RequestIdNumber 43)]
+    sendSignals next [approval]
+    fresh <- takeTest notices
+    KM.lookup "data" fresh @?= Just (object ["threadId" .= String "thread-1",
+      "kind" .= String "approval", "source" .= String "server_request"])
+    assertBool "new episode has its own identity" (KM.lookup "eventId" old /= KM.lookup "eventId" fresh)
+    timeout 150000 (atomically (readTQueue notices)) >>= (@?= Nothing)
+
+callbackIsolation :: IO ()
+callbackIsolation = withCatalog $ \dir catalog -> do
+  slow <- newTQueueIO
+  fast <- newTQueueIO
+  release <- newEmptyTMVarIO
+  let post = fakePost $ \url body -> if "slow" `T.isSuffixOf` url
+        then atomically (writeTQueue slow body) >> atomically (readTMVar release)
+        else atomically (writeTQueue fast body)
+  Events.withEvents dir testOwner post $ \active -> do
+    (push, _) <- atomically (Codex.beginCapture (Events.capture active) catalog)
+    runtime <- eventRuntime active
+    subscribe runtime Codex.Finished KM.empty "https://callback.example.com/slow"
+    subscribe runtime Codex.Finished KM.empty "https://callback.example.com/fast"
+    sendSignals push [Codex.Turn "thread-1" "first" "completed"]
+    _ <- takeTest slow
+    _ <- takeTest fast
+    sendSignals push [Codex.Turn "thread-1" "later" "completed"]
+    latest <- takeTest fast
+    KM.lookup "data" latest @?= Just (object ["threadId" .= String "thread-1",
+      "turnId" .= String "later", "status" .= String "completed"])
+    respondsWhileBlocked push catalog
+    timeout 150000 (atomically (readTQueue slow)) >>= (@?= Nothing)
+    atomically (putTMVar release ())
+
+partialCatalog :: IO ()
+partialCatalog = withCatalog $ \dir catalog -> do
+  scope <- maybe (fail "missing progress scope") pure (Map.lookup Codex.Progress (Codex.capabilities catalog))
+  let select kind item = KM.fromList ["kinds" .= [String kind], "itemTypes" .= [String item]]
+      explicit = Codex.grant Codex.Progress scope
+      native itemType itemId = JsonRpcMessageNotification (makeNotification "item/completed" (Just (object
+        ["threadId" .= String "thread", "turnId" .= String "turn", "item" .= object
+          ["type" .= String itemType, "id" .= itemId, "secret" .= String "private"],
+          "unknown" .= String "private"])))
+  assertBool "compatible item selector" (isJust (explicit (select "item_completed" "commandExecution")))
+  explicit (select "item_completed" "fileChange") @?= Nothing
+  explicit (KM.singleton "kinds" (toJSON [String "plan_updated"])) @?= Nothing
+  Codex.project catalog (native "fileChange" (String "fake-string-id")) @?= Nothing
+  fmap Codex.eventFields (Codex.project catalog (native "commandExecution" (String "item") ) >>= Codex.observation) @?=
+    Just (KM.fromList ["threadId" .= String "thread", "turnId" .= String "turn", "itemId" .= String "item",
+      "kind" .= String "item_completed", "itemType" .= String "commandExecution"])
+
+  let string = object ["type" .= String "string"]
+      plan = object ["type" .= String "object", "properties" .= object
+        ["threadId" .= string, "turnId" .= string, "plan" .= object
+           ["type" .= String "array", "items" .= object ["type" .= String "object", "properties" .=
+              object ["status" .= object ["enum" .= [String "pending", String "inProgress", String "completed"]]]]]]]
+      planOnly = object ["oneOf" .= [object ["properties" .= object
+        ["method" .= object ["const" .= String "turn/plan/updated"], "params" .= plan]]]]
+  BL.writeFile (dir </> "ServerNotification.json") (encode planOnly)
+  planCatalog <- fst . Codex.compileEvents <$> loadDocuments dir
+  planScope <- maybe (fail "missing plan scope") pure (Map.lookup Codex.Progress (Codex.capabilities planCatalog))
+  assertBool "plan survives without item metadata" (isJust (Codex.grant Codex.Progress planScope KM.empty))
+  assertBool "existing item scope does not silently become plan" (not (Codex.supports planScope scope))
 
 webhook :: IO ()
 webhook = do

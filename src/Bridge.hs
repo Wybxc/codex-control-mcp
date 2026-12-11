@@ -9,7 +9,7 @@ import CodexReconcile (withReconciliation)
 import Config (Duration)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
-import Control.Exception (SomeAsyncException, SomeException, displayException, finally, fromException, mask_, tryJust)
+import Control.Exception (SomeAsyncException, SomeException, bracket, displayException, finally, fromException, mask_, tryJust)
 import Control.Monad (forM_, unless, when)
 import Control.Retry (applyAndDelay, capDelay, defaultRetryStatus, exponentialBackoff)
 import Data.Aeson
@@ -150,13 +150,12 @@ withValidatedConnection settings observer cache use = do
     case (observer, catalog) of
       (Just destination, Catalog _ _ _ (Just (eventCatalog, diagnostics))) -> do
         for_ diagnostics (logLine . ("event source: " <>))
-        withReconciliation connection (registryOf catalog) destination $ \schedule -> do
-          atomically $ do
-            Events.setCatalog destination (Just eventCatalog)
-            setIngress connection $ \message -> for_ (Events.project eventCatalog message) $ \signal -> do
+        bracket (atomically (Events.beginCapture destination eventCatalog)) (atomically . snd) $ \(publish, _) ->
+          withReconciliation connection (registryOf catalog) publish (Events.reconciliationDrop destination) $ \schedule -> do
+            atomically $ setIngress connection $ \message -> for_ (Events.project eventCatalog message) $ \signal -> do
               now <- getCurrentTime
-              atomically (Events.pushSignal destination now signal >> schedule signal)
-          run `finally` atomically (Events.setCatalog destination Nothing >> setIngress connection (const (pure ())))
+              atomically (publish now signal >> schedule signal)
+            run `finally` atomically (setIngress connection (const (pure ())))
       _ -> run
 
 awaitReady :: TVar BridgeState -> STM BridgeState

@@ -6,28 +6,28 @@ module MCP.Events
 
 import CodexEvents
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (link, mapConcurrently_, withAsync)
+import Control.Concurrent.Async (link, replicateConcurrently_, withAsync)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (IOException, catch)
-import Control.Monad (foldM, forM_, forever, guard, unless, void, when)
+import Control.Exception (IOException, bracket, catch, throwIO)
+import Control.Monad (forM_, forever, guard, unless, void, when)
 import Data.Aeson hiding (decode)
 import Data.Aeson.Types (Parser, parseMaybe)
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
-import Data.Char (ord)
 import Data.List (sortOn)
+import Control.Applicative ((<|>))
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock
-import qualified Data.Vector as V
 import GHC.Generics (Generic)
 import JsonRpc
 import MCP.EventStore
-import MCP.Runtime
+import MCP.Runtime hiding (release)
 import MCP.Webhook
 import System.IO (hPutStrLn, stderr)
 
@@ -37,19 +37,28 @@ data Identity = Identity
 
 data Subscription = Subscription
   { identity :: !Identity, starts :: !UTCTime, expires :: !UTCTime, secret :: !Text
-  , previous :: !(Maybe (Text, UTCTime))
+  , previous :: !(Maybe (Text, UTCTime)), granted :: !(Maybe Support)
   } deriving (Eq, Generic, FromJSON, ToJSON)
 
 data State = State
   { format :: !Int, subscriptions :: !(Map.Map Text Subscription) }
   deriving (Eq, Generic, FromJSON, ToJSON)
 
+data Queued = Queued !Integer !UTCTime !Observation
+
+data Counters = Counters
+  { retired :: !Int, expired :: !Int, limited :: !Int
+  , busyDrops :: !Int, failed :: !Int, reconcileDrops :: !Int
+  }
+
 data Events = Events
   { file :: !FilePath, state :: !(MVar State), live :: !(TVar State)
-  , gates :: !(V.Vector (MVar ()))
-  , catalog :: !(TVar (Set.Set EventType)), upstream :: !(TVar (Set.Set EventType))
-  , queue :: !(TBQueue (UTCTime, Signal)), losses :: !(TVar Int)
-  , observed :: !(TVar (Set.Set EventType)), currentOwner :: !Owner
+  , gates :: !(MVar (Map.Map Text (Int, MVar ())))
+  , current :: !(TVar (Maybe (Integer, Map.Map EventType Support))), generation :: !(TVar Integer)
+  , upstream :: !(TVar (Set.Set EventType))
+  , queue :: !(TBQueue Queued), losses :: !(TVar Int)
+  , fanout :: !(TVar [(Queued, Text)]), busy :: !(TVar (Set.Set Text)), rate :: !(TVar (Map.Map Text UTCTime))
+  , counters :: !(TVar Counters), observed :: !(TVar (Set.Set EventType)), currentOwner :: !Owner
   , checks :: !(TVar (Map.Map (Text, Text, Text) UTCTime))
   , transport :: !Post
   }
@@ -60,14 +69,15 @@ withEvents directory ownerId post use = withStore directory (State 1 Map.empty) 
     fail "Unsupported event state format or limits"
   now <- getCurrentTime
   let initial = prune now ownerId restored
-  when (initial /= restored) (writeStore path initial)
-  events <- Events path <$> newMVar initial <*> newTVarIO initial <*> V.replicateM 16 (newMVar ())
-    <*> newTVarIO Set.empty <*> newTVarIO Set.empty <*> newTBQueueIO 256 <*> newTVarIO 0
-    <*> newTVarIO Set.empty <*> pure ownerId <*> newTVarIO Map.empty <*> pure post
+  when (initial /= restored) (writeStore path initial >>= either throwIO pure)
+  events <- Events path <$> newMVar initial <*> newTVarIO initial <*> newMVar Map.empty
+    <*> newTVarIO Nothing <*> newTVarIO 0 <*> newTVarIO Set.empty <*> newTBQueueIO 256 <*> newTVarIO 0
+    <*> newTVarIO [] <*> newTVarIO Set.empty <*> newTVarIO Map.empty
+    <*> newTVarIO (Counters 0 0 0 0 0 0) <*> newTVarIO Set.empty <*> pure ownerId <*> newTVarIO Map.empty <*> pure post
   withAsync (expireSubscriptions events) $ \expiry ->
-    withAsync (deliveryWorker events) $ \worker -> do
+    withAsync (replicateConcurrently_ 4 (deliveryWorker events)) $ \workers -> do
       link expiry
-      link worker
+      link workers
       use events
 
 enqueueLatest :: TBQueue a -> TVar Int -> a -> STM ()
@@ -77,41 +87,100 @@ enqueueLatest fifo overflows entry = do
   writeTBQueue fifo entry
 
 capture :: Events -> Capture
-capture events = Capture update (\now signal -> enqueueLatest (queue events) (losses events) (now, signal))
+capture events = Capture begin (count events (\c -> c {reconcileDrops = reconcileDrops c + 1}))
   where
-    update current = do
-      writeTVar (catalog events) (maybe Set.empty compatible current)
-      forM_ current (writeTVar (upstream events) . declared)
+    begin native = do
+      ident <- stateTVar (generation events) (\n -> (n + 1, n + 1))
+      let available = capabilities native
+      discardQueued
+      writeTVar (current events) (Just (ident, available))
+      writeTVar (upstream events) (declared native)
+      episode <- newTVar emptyEpisode
+      seen <- newTVar Map.empty
+      let publish now signal = do
+            active <- isCurrent events ident
+            when active $ do
+              (next, values) <- reduce <$> readTVar episode <*> pure signal
+              writeTVar episode $! next
+              forM_ values $ \value -> do
+                let (name, key) = eventKey value
+                    fields = eventFields value
+                    changeable = KM.lookup "kind" fields == Just (String "plan_updated")
+                when (maybe False (`allows` value) (Map.lookup name available)) $ do
+                  modifyTVar' (observed events) (Set.insert name)
+                  memory <- readTVar seen
+                  let duplicate = case Map.lookup (name, key) memory of
+                        Just (recorded, previousFields) ->
+                          diffUTCTime now recorded < 3600 && (not changeable || previousFields == fields)
+                        Nothing -> False
+                  unless duplicate $ do
+                    -- Native observation dedup runs before fan-out and tracks no deliveries.
+                    when (name /= NeedsAttention) $
+                      writeTVar seen (Map.insert (name, key) (now, fields)
+                        (if Map.size memory >= 2048 then Map.deleteMin memory else memory))
+                    enqueueLatest (queue events) (losses events) (Queued ident now value)
+          finish = do
+            active <- isCurrent events ident
+            when active (writeTVar (current events) Nothing >> discardQueued)
+      pure (publish, finish)
+    discardQueued = do
+      old <- flushTBQueue (queue events)
+      rest <- stateTVar (fanout events) (, [])
+      count events (\c -> c {retired = retired c + length old + length rest})
+
+isCurrent :: Events -> Integer -> STM Bool
+isCurrent events ident = maybe False ((== ident) . fst) <$> readTVar (current events)
+
+catalog :: Events -> STM (Map.Map EventType Support)
+catalog events = maybe Map.empty snd <$> readTVar (current events)
+
+count :: Events -> (Counters -> Counters) -> STM ()
+count events = modifyTVar' (counters events)
 
 diagnostics :: Events -> IO Text
 diagnostics events = atomically $ do
-  available <- readTVar (catalog events)
+  available <- catalog events
   seenEvents <- readTVar (observed events)
   definitions <- readTVar (upstream events)
-  dropped <- readTVar (losses events)
+  drops <- readTVar (losses events)
+  stats <- readTVar (counters events)
+  active <- subscriptions <$> readTVar (live events)
   let names = T.intercalate ", " . map eventName . Set.toAscList
-  pure ("Events declared by Codex: " <> names definitions <> "\nCompatible: " <> names available
-    <> "\nObserved: " <> names seenEvents <> "\nEvent queue overflows since start: " <> T.pack (show dropped))
+      report label number = label <> ": " <> T.pack (show number)
+  pure $ T.intercalate "\n"
+    ["Events declared by Codex: " <> names definitions, "Compatible: " <> names (Map.keysSet available)
+    , "Observed: " <> names seenEvents
+    , report "Subscriptions paused for schema availability" (Map.size (Map.filter (not . subscriptionSupported available) active))
+    , report "Event queue overflows since start" drops
+    , report "Queued observations or fan-out entries discarded on connection change" (retired stats)
+    , report "Expired event work" (expired stats), report "Progress rate limits" (limited stats)
+    , report "Busy subscription skips" (busyDrops stats), report "Failed deliveries" (failed stats)
+    , report "Reconciliation capacity drops or truncated bootstrap pages" (reconcileDrops stats)]
 
 modifyState :: Events -> (State -> (State, a)) -> IO a
-modifyState events change = modifyMVarMasked (state events) $ \old -> do
-  let (new, result) = change old
-  when (old /= new) $ do
-    writeStore (file events) new
-    atomically (writeTVar (live events) new)
-  pure (new, result)
+modifyState events change = do
+  (synced, result) <- modifyMVarMasked (state events) $ \old -> do
+    let (new, result) = change old
+    if old == new then pure (old, (Right (), result)) else do
+      synced <- writeStore (file events) new
+      -- The rename took effect even if the following directory sync failed.
+      atomically (writeTVar (live events) new)
+      pure (new, (synced, result))
+  either throwIO (const (pure result)) synced
 
--- Mutation and the start of each delivery share a lock for the subscription.
--- Different stripes can make progress while one callback is slow.
+-- The gate is keyed by the exact subscription and reclaimed when unused.
 withSubscription :: Events -> Text -> IO a -> IO a
-withSubscription events sid action = withMVar gate (const action)
+withSubscription events sid action = bracket acquire release (\gate -> withMVar gate (const action))
   where
-    stripe = maybe 0 (ord . snd) (T.unsnoc sid) `mod` V.length (gates events)
-    gate = gates events V.! stripe
+    acquire = modifyMVarMasked (gates events) $ \table -> do
+      (n, gate) <- maybe ((0,) <$> newMVar ()) pure (Map.lookup sid table)
+      pure (Map.insert sid (n + 1, gate) table, gate)
+    release _ = modifyMVarMasked_ (gates events) $ \table ->
+      pure (Map.update (\(n, gate) -> if n == 1 then Nothing else Just (n - 1, gate)) sid table)
 
 feature :: Events -> Feature
 feature events = Feature "events" KM.empty
-  [ Method "events/list" Immediate unpaged (\_ () -> Right . eventDefinitions <$> readTVarIO (catalog events))
+  [ Method "events/list" Immediate unpaged (\_ () -> Right . eventDefinitions <$> atomically (catalog events))
       (\context definitions -> complete context ["events" .= definitions])
   , Method "events/subscribe" Cancellable subscriptionParams (add events) (\_ x -> x)
   , Method "events/unsubscribe" Cancellable identityParams (remove events) (\_ () -> object [])
@@ -153,7 +222,7 @@ identityKey :: Identity -> Text
 identityKey value = "sub_" <> digestText (encode (principal value, destination value, eventType value,
   sortOn fst (KM.toList (arguments value))))
 
-data Episode = Episode !(Map.Map Text [Text]) !(Map.Map (Text, RequestId) Text) !Integer
+data Episode = Episode !(Map.Map Text [(Text, Bool)]) !(Map.Map (Text, RequestId) Text) !Integer
   deriving (Eq, Show)
 
 emptyEpisode :: Episode
@@ -163,16 +232,22 @@ reduce :: Episode -> Signal -> (Episode, [Observation])
 reduce (Episode flags callbacks episode) signal = case signal of
   Flags thread kinds active ->
     let prior = Map.findWithDefault [] thread flags
-        fresh = filter (\kind -> kind `notElem` prior && not (hasRequest thread kind)) kinds
-        updated = if null kinds then Map.delete thread flags else boundedInsert thread kinds flags
+        fresh = filter (\kind -> all ((/= kind) . fst) prior && not (hasRequest thread kind)) kinds
+        paired = [(kind, fromMaybe (hasRequest thread kind) (lookup kind prior)) | kind <- kinds]
+        updated = if null kinds then Map.delete thread flags else boundedInsert thread paired flags
         pendingCallbacks = if active then callbacks else Map.filterWithKey (\(t, _) _ -> t /= thread) callbacks
-    in (Episode updated pendingCallbacks (episode + 1), map (attention thread Nothing "thread_status" (T.pack (show episode))) fresh)
+    in (Episode updated pendingCallbacks (episode + 1),
+        map (attention thread Nothing "thread_status" (T.pack (show episode))) fresh)
   Callback thread turn kind request ->
     let key = (thread, request)
         first = Map.notMember key callbacks
-        flagAlready = kind `elem` Map.findWithDefault [] thread flags && not (hasRequest thread kind)
+        attachedKinds = Map.findWithDefault [] thread flags
+        flagAlready = lookup kind attachedKinds == Just False
+        updatedFlags = if flagAlready
+          then Map.insert thread (map (\entry@(k, _) -> if k == kind then (k, True) else entry) attachedKinds) flags
+          else flags
         updated = boundedInsert key kind callbacks
-    in (Episode flags updated (episode + 1),
+    in (Episode updatedFlags updated (episode + 1),
           [attention thread turn "server_request" (T.pack (show episode)) kind | first && not flagAlready])
   Resolved thread request -> (Episode flags (Map.delete (thread, request) callbacks) episode, [])
   _ -> (Episode flags callbacks episode, maybe [] pure (observation signal))
@@ -180,48 +255,73 @@ reduce (Episode flags callbacks episode) signal = case signal of
     hasRequest thread kind = any (\((t,_), k) -> thread == t && kind == k) (Map.toList callbacks)
     attention :: Text -> Maybe Text -> Text -> Text -> Text -> Observation
     attention thread turn source ordinal kind = Observation NeedsAttention (thread <> ":" <> kind <> ":" <> ordinal)
-      (KM.fromList (["threadId" .= thread, "source" .= (source :: Text), "kind" .= kind]
+      (KM.fromList (["threadId" .= thread, "source" .= source, "kind" .= kind]
       ++ ["turnId" .= t | Just t <- [turn]]))
     boundedInsert :: Ord k => k -> v -> Map.Map k v -> Map.Map k v
     boundedInsert key value prior = Map.insert key value
       (if Map.size prior >= 512 && Map.notMember key prior then Map.deleteMin prior else prior)
 
 add :: Events -> Context -> Incoming -> IO (Either JsonRpcError Value)
-add events context (Incoming target@(Target name _ url) key ttl)
+add events context (Incoming target@(Target name args url) key ttl)
   | owner context /= currentOwner events = pure (Left (rpcError (-32600) "Event owner is not authorized"))
   | otherwise = withSubscription events sid $ do
-      supported <- Set.member name <$> readTVarIO (catalog events)
-      if not supported then pure (Left (invalidParams "Event is unavailable for this Codex connection")) else do
-        now <- getCurrentTime
-        verification <- verifyEndpoint events now ident sid url key
-        case verification of
-          Left problem -> pure (Left (JsonRpcError (-32015) "Callback verification failed"
-            (Just (object ["reason" .= reason problem]))))
-          Right () -> do
-            verifiedAt <- getCurrentTime
-            stillSupported <- Set.member name <$> readTVarIO (catalog events)
-            if not stillSupported then pure (Left (invalidParams "Event became unavailable")) else
-              modifyState events $ \old ->
-                let current = prune verifiedAt (owner context) old
-                    lifetime = maybe 86400 (min 86400 . (/ 1000) . fromIntegral) ttl
-                    expiry = addUTCTime lifetime verifiedAt
-                    before = Map.lookup sid (subscriptions current)
-                    oldKey = case before of
-                      Just prev | secret prev /= encodedKey key -> Just (secret prev, addUTCTime 300 verifiedAt)
-                                | otherwise -> previous prev
-                      _ -> Nothing
-                    next = Map.insert sid (Subscription ident (maybe verifiedAt starts before) expiry (encodedKey key) oldKey) (subscriptions current)
-                    result = object ["id" .= sid, "refreshBefore" .= expiry, "cursor" .= Null, "truncated" .= False]
-                in if Map.size next > 64
-                  then (current, Left (rpcError (-32603) "Subscription capacity reached"))
-                  else (current {subscriptions = next}, Right result)
+      now <- getCurrentTime
+      before <- activeSubscription now
+      available <- atomically (catalog events)
+      case resolveGrant available before of
+        Nothing -> pure unavailable
+        Just scope -> do
+          verification <- verifyEndpoint events now ident sid url key
+          case verification of
+            Left problem -> pure (Left (JsonRpcError (-32015) "Callback verification failed"
+              (Just (object ["reason" .= reason problem]))))
+            Right () -> do
+              verifiedAt <- getCurrentTime
+              currentCapabilities <- atomically (catalog events)
+              if not (maybe False (`supports` scope) (Map.lookup name currentCapabilities))
+                then pure unavailable
+                else modifyState events $ \old ->
+                  let valid = prune verifiedAt (owner context) old
+                      lifetime = maybe 86400 (min 86400 . (/ 1000) . fromIntegral) ttl
+                      expiry = addUTCTime lifetime verifiedAt
+                      oldKey = case before of
+                        Just prev | secret prev /= encodedKey key -> Just (secret prev, addUTCTime 300 verifiedAt)
+                                  | otherwise -> previous prev
+                        _ -> Nothing
+                      next = Map.insert sid (Subscription ident (maybe verifiedAt starts before)
+                        expiry (encodedKey key) oldKey (Just scope)) (subscriptions valid)
+                      result = object ["id" .= sid, "refreshBefore" .= expiry, "cursor" .= Null, "truncated" .= False]
+                  in if Map.size next > 64
+                    then (valid, Left (rpcError (-32603) "Subscription capacity reached"))
+                    else (valid {subscriptions = next}, Right result)
   where
     ident = makeIdentity context target
     sid = identityKey ident
+    unavailable = Left (invalidParams "The event or its filter is incompatible with the connected Codex catalog")
+    activeSubscription now = do
+      entry <- Map.lookup sid . subscriptions <$> readTVarIO (live events)
+      pure (entry >>= \sub -> sub <$ guard (expires sub > now))
+    resolveGrant available before = do
+      supported <- Map.lookup name available
+      scope <- case before of
+        Just sub -> subscriptionScope sub
+        Nothing -> grant name supported args
+      scope <$ guard (supports supported scope)
     reason CallbackTimeout = String "timeout"
     reason UnsafeDestination = String "invalid_url"
     reason ConnectionFailed = String "connection_failed"
     reason ChallengeFailed = String "challenge_failed"
+
+subscriptionScope :: Subscription -> Maybe Support
+subscriptionScope sub = granted sub <|> grant name (legacySupport name) (arguments settings)
+  where
+    settings = identity sub
+    name = eventType settings
+
+subscriptionSupported :: Map.Map EventType Support -> Subscription -> Bool
+subscriptionSupported available sub = fromMaybe False $ supports
+  <$> Map.lookup (eventType (identity sub)) available <*> subscriptionScope sub
+
 
 verifyEndpoint :: Events -> UTCTime -> Identity -> Text -> CallbackUrl -> SigningKey -> IO (Either DeliveryError ())
 verifyEndpoint events now ident sid url key = do
@@ -263,91 +363,115 @@ expireSubscriptions events = forever $ do
     hPutStrLn stderr "codex-mcp: could not persist expired subscription cleanup"
   threadDelay 60000000
 
+-- Four workers share one FIFO and at most one observation's fan-out. A
+-- subscription holds one slot through its retries. While it is busy, later
+-- matching observations remain available to other subscriptions.
 deliveryWorker :: Events -> IO ()
-deliveryWorker events = loop emptyEpisode Map.empty Map.empty
+deliveryWorker events = forever $ do
+  atomically (queueReady events)
+  now <- getCurrentTime
+  bracket (atomically (takeWork events now)) release $ \work ->
+    forM_ work $ \(queued, sid) -> attempt events queued sid 0
   where
-    loop episode seen rate = do
-      (occurred, signal) <- atomically (readTBQueue (queue events))
-      let (next, observations) = reduce episode signal
-      now <- getCurrentTime
-      available <- readTVarIO (catalog events)
-      let active = filter ((`Set.member` available) . fst . eventKey) observations
-      atomically (modifyTVar' (observed events) (Set.union (Set.fromList (map (fst . eventKey) active))))
-      (recent, limited) <- foldM (deliverObservation occurred now) (seen, rate) active
-      loop next recent limited
+    release work = forM_ work $ \(_, sid) ->
+      atomically (modifyTVar' (busy events) (Set.delete sid))
 
-    deliverObservation occurred now (seen, rate) value = do
-      let (name, key) = eventKey value
-          fields = eventFields value
-          dedupKey = (name, key)
-          changeable = KM.lookup "kind" fields == Just (String "plan_updated")
+queueReady :: Events -> STM ()
+queueReady events =
+  (readTVar (fanout events) >>= check . not . null)
+    `orElse` (isEmptyTBQueue (queue events) >>= check . not)
+
+takeWork :: Events -> UTCTime -> STM (Maybe (Queued, Text))
+takeWork events now = do
+  entries <- readTVar (fanout events)
+  case entries of
+    [] -> do
+      next <- tryReadTBQueue (queue events)
+      forM_ next $ \entry@(Queued epoch occurred value) -> do
+        same <- isCurrent events epoch
+        let (name, _) = eventKey value
+        if not same then count events (\c -> c {retired = retired c + 1})
+        else if diffUTCTime now occurred >= maxEventAge then count events (\c -> c {expired = expired c + 1})
+        else do
+          available <- catalog events
+          subs <- subscriptions <$> readTVar (live events)
+          let matching sub = eventType (identity sub) == name && starts sub <= occurred && expires sub > now
+                && subscriptionSupported available sub && maybe False (`allows` value) (subscriptionScope sub)
+                && maybe False (`accepts` value) (parseMaybe (filterFor name) (arguments (identity sub)))
+          writeTVar (fanout events) [(entry, sid) | (sid, sub) <- Map.toList subs, matching sub]
+      pure Nothing
+    (entry@(Queued _ occurred value), sid) : rest -> do
+      writeTVar (fanout events) rest
+      active <- readTVar (busy events)
+      rates <- Map.filter ((< 10) . diffUTCTime now) <$> readTVar (rate events)
+      let (name, _) = eventKey value
           progress = name `elem` [Progress, NativeItemStarted]
-          stale = diffUTCTime now occurred >= maxEventAge
-          duplicate = case Map.lookup dedupKey seen of
-            Just (_, previousFields) -> not changeable || previousFields == fields
-            Nothing -> False
-      if stale || duplicate then pure (seen, rate) else do
-        snapshot <- readTVarIO (live events)
-        let limited = Map.filter ((< 10) . diffUTCTime now) rate
-            allowed (sid, sub) =
-              let settings = identity sub
-              in eventType settings == name && expires sub > now && occurred >= starts sub
-                 && principal settings == ownerText (currentOwner events)
-                 && (not progress || Map.notMember sid limited)
-                 && maybe False (`accepts` value) (parseMaybe (filterFor name) (arguments settings))
-            targets = map fst (filter allowed (Map.toList (subscriptions snapshot)))
-            stable = digestText (encode dedupKey)
-            ident = "evt_" <> if changeable || name == NeedsAttention
-              then digestText (encode (stable, occurred)) else stable
-            body = BL.toStrict (encode (object ["eventId" .= ident, "name" .= name,
-              "timestamp" .= occurred, "data" .= fields, "cursor" .= Null]))
-            window = Map.filter ((< 3600) . diffUTCTime now . fst) seen
-            bounded = if Map.size window >= 2048 then Map.deleteMin window else window
-            newSeen = case targets of [] -> bounded; _ -> Map.insert dedupKey (now, fields) bounded
-            newRate = if progress then foldr (\sid -> Map.insert sid now) limited targets else limited
-        sendInGroups (attempt name occurred ident body) targets
-        pure (newSeen, newRate)
+      if diffUTCTime now occurred >= maxEventAge then
+        count events (\c -> c {expired = expired c + 1}) >> pure Nothing
+      else if Set.member sid active then
+        count events (\c -> c {busyDrops = busyDrops c + 1}) >> pure Nothing
+      else if progress && Map.member sid rates then
+        count events (\c -> c {limited = limited c + 1}) >> pure Nothing
+      else do
+        writeTVar (busy events) (Set.insert sid active)
+        writeTVar (rate events) (if progress
+          then Map.insert sid now (if Map.size rates >= 128 then Map.deleteMin rates else rates)
+          else rates)
+        pure (Just (entry, sid))
 
-    attempt name occurred ident body sid = deliver (0 :: Int)
-      where
-        deliver n = do
-          retryable <- withSubscription events sid $ do
-            now <- getCurrentTime
-            available <- readTVarIO (catalog events)
-            snapshot <- readTVarIO (live events)
-            let target = do
-                  sub <- Map.lookup sid (subscriptions snapshot)
-                  let settings = identity sub
-                  guard (expires sub > now && occurred >= starts sub && diffUTCTime now occurred < maxEventAge
-                    && eventType settings == name && principal settings == ownerText (currentOwner events)
-                    && Set.member name available)
-                  url <- callbackUrl (destination settings)
-                  key <- signingKey (secret sub)
-                  let oldKey = do (encoded, untilTime) <- previous sub; guard (untilTime > now); signingKey encoded
-                  pure (url, key : maybe [] pure oldKey, settings)
-            case target of
-              Nothing -> pure False
-              Just (url, keys, settings) -> do
-                result <- transport events url sid ident keys body
-                case result of
-                  Right (410, _) -> do
-                    atomically $ modifyTVar' (checks events)
-                      (Map.filterWithKey (\(who, targetUrl, _) _ -> who /= principal settings || targetUrl /= destination settings))
-                    modifyState events (\old -> (deleteSubscription sid old, ()))
-                    pure False
-                  Right (status, _) -> pure (status == 408 || status == 429 || (status >= 500 && status < 600))
-                  Left CallbackTimeout -> pure True
-                  Left ConnectionFailed -> pure True
-                  Left _ -> pure False
-            `catch` \(_ :: IOException) -> hPutStrLn stderr "codex-mcp: webhook attempt failed" >> pure False
-          when (retryable && n < 2) (threadDelay (250000 * (2 ^ n)) >> deliver (n + 1))
+data Attempt = Sent | Retry | Failed | Skipped
+
+attempt :: Events -> Queued -> Text -> Int -> IO ()
+attempt events queued@(Queued epoch occurred value) sid n = do
+  outcome <- withSubscription events sid deliver `catch` \(_ :: IOException) -> pure Failed
+  case outcome of
+    Retry | n < 2 -> threadDelay (250000 * (2 ^ n)) >> attempt events queued sid (n + 1)
+    Retry -> markFailed
+    Failed -> markFailed
+    _ -> pure ()
+  where
+    markFailed = atomically (count events (\c -> c {failed = failed c + 1}))
+    (name, key) = eventKey value
+    fields = eventFields value
+    stable = digestText (encode (name, key))
+    changeable = KM.lookup "kind" fields == Just (String "plan_updated")
+    ident = "evt_" <> if changeable || name == NeedsAttention then digestText (encode (stable, occurred)) else stable
+    body = BL.toStrict (encode (object ["eventId" .= ident, "name" .= name, "timestamp" .= occurred,
+      "data" .= fields, "cursor" .= Null]))
+    deliver = do
+      now <- getCurrentTime
+      candidate <- atomically $ do
+        validGeneration <- isCurrent events epoch
+        available <- catalog events
+        snapshot <- readTVar (live events)
+        if diffUTCTime now occurred >= maxEventAge then
+          count events (\c -> c {expired = expired c + 1}) >> pure Nothing
+        else if not validGeneration then
+          count events (\c -> c {retired = retired c + 1}) >> pure Nothing
+        else pure $ do
+          sub <- Map.lookup sid (subscriptions snapshot)
+          guard (expires sub > now && starts sub <= occurred && subscriptionSupported available sub
+            && maybe False (`allows` value) (subscriptionScope sub))
+          let settings = identity sub
+          url <- callbackUrl (destination settings)
+          signing <- signingKey (secret sub)
+          let oldKey = do (encoded, untilTime) <- previous sub; guard (untilTime > now); signingKey encoded
+          pure (url, signing : maybe [] pure oldKey, settings)
+      case candidate of
+        Nothing -> pure Skipped
+        Just (url, keys, settings) -> do
+          result <- transport events url sid ident keys body
+          case result of
+            Right (410, _) -> do
+              atomically $ modifyTVar' (checks events)
+                (Map.filterWithKey (\(who, target, _) _ -> who /= principal settings || target /= destination settings))
+              modifyState events (\old -> (deleteSubscription sid old, ()))
+              pure Failed
+            Right (status, _) | status >= 200 && status < 300 -> pure Sent
+                              | status == 408 || status == 429 || (status >= 500 && status < 600) -> pure Retry
+            Left CallbackTimeout -> pure Retry
+            Left ConnectionFailed -> pure Retry
+            _ -> pure Failed
 
 maxEventAge :: NominalDiffTime
 maxEventAge = 45
-
-sendInGroups :: (a -> IO ()) -> [a] -> IO ()
-sendInGroups _ [] = pure ()
-sendInGroups send entries = do
-  let (group, rest) = splitAt 4 entries
-  mapConcurrently_ send group
-  sendInGroups send rest

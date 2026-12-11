@@ -1,6 +1,6 @@
 module MCP.EventStore (withStore, writeStore) where
 
-import Control.Exception (bracket, mask_, onException, uninterruptibleMask_)
+import Control.Exception (IOException, bracket, mask_, onException, try)
 import Control.Monad (unless)
 import Data.Aeson
 import qualified Data.ByteString.Lazy as BL
@@ -36,16 +36,18 @@ withStore path empty use = do
       ) $ \e -> if isDoesNotExistError e then pure empty else ioError e
     use statePath state
 
-writeStore :: ToJSON a => FilePath -> a -> IO ()
+writeStore :: ToJSON a => FilePath -> a -> IO (Either IOException ())
 writeStore path state = mask_ $ do
   let directory = takeDirectory path
   (temp, handle) <- openBinaryTempFile directory ".events.tmp"
-  (uninterruptibleMask_ $ do
+  (do
       Files.setFileMode temp 0o600
       BL.hPut handle (encode state)
       hFlush handle
       fd <- handleToFd handle
       bracket (pure fd) closeFd fileSynchronise
-      renameFile temp path
-      bracket (openFd directory ReadOnly defaultFileFlags) closeFd fileSynchronise
+      bracket (openFd directory ReadOnly defaultFileFlags) closeFd $ \directoryFd -> do
+        renameFile temp path
+        -- Report a failed sync after the caller has accounted for the rename.
+        try (fileSynchronise directoryFd)
     ) `onException` (catchIOError (hClose handle) (const (pure ())) >> catchIOError (removeFile temp) (const (pure ())))
