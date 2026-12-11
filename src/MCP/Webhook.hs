@@ -1,6 +1,6 @@
 module MCP.Webhook
   ( CallbackUrl, callbackUrl, urlText, SigningKey, signingKey, encodedKey
-  , Post, curlPost, DeliveryError (..), signature, verify, digestText, publicAddress
+  , Post, checkCurl, curlPost, DeliveryError (..), signature, verify, digestText, publicAddress
   ) where
 
 import Control.Exception (IOException, try)
@@ -24,6 +24,7 @@ import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Word (Word8, Word16, Word32)
 import Network.Socket
 import Network.URI (URI (..), URIAuth (..), parseURI)
+import System.Directory (findExecutable)
 import System.Exit (ExitCode (..))
 import System.IO (hClose, hFlush)
 import System.IO.Temp (withSystemTempFile)
@@ -99,6 +100,16 @@ verify post target subscription key = do
 newtype Echo = Echo Text
 instance FromJSON Echo where parseJSON = withObject "verification response" (fmap Echo . (.: "challenge"))
 
+curlPath :: FilePath
+curlPath = "/usr/bin/curl"
+
+checkCurl :: IO ()
+checkCurl = do
+  available <- findExecutable curlPath
+  case available of
+    Nothing -> fail "Events require an executable /usr/bin/curl. Install the system curl package before enabling Events."
+    Just _ -> pure ()
+
 curlPost :: Post
 curlPost (CallbackUrl target host) subscription ident keys body = do
   result <- timeout 9000000 (try perform :: IO (Either IOException (Either DeliveryError (Int, BS.ByteString))))
@@ -138,7 +149,7 @@ curlPost (CallbackUrl target host) subscription ident keys body = do
                   ]
                 config = B8.unlines [k <> " = \"" <> escape v <> "\"" | (k, v) <- options]
                 escape = BS.concatMap (\c -> if c == 34 || c == 92 then BS.pack [92,c] else BS.singleton c)
-                curl = (proc "/usr/bin/curl"
+                curl = (proc curlPath
                   [ "--disable", "--config", "-", "--silent", "--http1.1", "--globoff"
                   , "--proxy", "", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https"
                   , "--no-location", "--max-redirs", "0", "--connect-timeout", "4", "--max-time", "8"

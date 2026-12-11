@@ -19,40 +19,47 @@ import Schema
 -- Codex globally broadcasts thread status. Turn/item notifications are scoped to
 -- attached connections. Read only loaded or newly active conversations through
 -- the admitted tools, with a small retry window for persisted turn metadata.
-withReconciliation :: Connection -> Registry -> Capture -> ((Signal -> STM ()) -> IO a) -> IO a
-withReconciliation connection registry sink action = do
+withReconciliation :: Connection -> Registry -> Ingress -> STM () -> ((Signal -> STM ()) -> IO a) -> IO a
+withReconciliation connection registry publish dropped action = do
   jobs <- newTVarIO (Map.empty :: Map.Map Text Int)
+  reading <- newTVarIO Nothing
   since <- floor <$> getPOSIXTime
-  withAsync (bootstrap jobs) $ \initial ->
+  withAsync (bootstrap jobs reading) $ \initial ->
     withAsync (loop jobs since Map.empty) $ \worker -> do
       link initial
       link worker
       action $ \signal -> case signal of
-        Flags thread _ active ->
-          modifyTVar' jobs (add thread (if active then 1 else 3))
+        Flags thread _ active -> do
+          modifyTVar' reading (fmap (\(target, superseded) -> (target, superseded || target == thread)))
+          scheduleJob jobs thread (if active then 1 else 3)
         _ -> pure ()
   where
-    add key attempts entries
-      | Map.size entries >= 128 && Map.notMember key entries = entries
-      | otherwise = Map.insertWith max key attempts entries
+    scheduleJob jobs thread retries = do
+      queued <- readTVar jobs
+      if Map.size queued >= 128 && Map.notMember thread queued
+        then dropped
+        else writeTVar jobs (Map.insertWith max thread retries queued)
     invoke name fields = case lookupTool name registry >>= either (const Nothing) Just . flip admitObject (KM.fromList fields) of
       Nothing -> pure Nothing
       Just request -> do
         outcome <- dispatch 2 connection request
         pure $ case outcome of Responded value -> Just value; _ -> Nothing
-    bootstrap jobs = do
+    bootstrap jobs reading = do
       threads <- invoke "codex_thread_loaded_list" ["limit" .= (128 :: Int)]
-      let loaded = fromMaybe [] (threads >>= parseMaybe (withObject "loaded threads" (\o -> o .: "data")))
+      let (loaded, cursor) = fromMaybe ([], Nothing) (threads >>= parseMaybe
+            (withObject "loaded threads" (\o -> (,) <$> o .: "data" <*> o .:? "nextCursor")))
+      when (length loaded > 128 || cursor /= (Nothing :: Maybe Text)) (atomically dropped)
       forM_ (take 128 loaded) $ \thread -> do
+        atomically (writeTVar reading (Just (thread, False)))
         details <- invoke "codex_thread_read" ["threadId" .= (thread :: Text)]
         let status = details >>= parseMaybe (withObject "thread/read" (\o -> o .: "thread" >>= (.: "status")))
-        forM_ (status >>= statusSignal thread) $ \signal -> case signal of
-          Flags _ _ True -> do
-            now <- getCurrentTime
-            atomically $ do
-              pushSignal sink now signal
-              modifyTVar' jobs (add thread 1)
-          _ -> pure ()
+        now <- getCurrentTime
+        atomically $ do
+          latest <- stateTVar reading (, Nothing)
+          when (latest == Just (thread, False)) $
+            forM_ (status >>= statusSignal thread) $ \signal -> case signal of
+              Flags _ _ True -> publish now signal >> scheduleJob jobs thread 1
+              _ -> pure ()
     loop jobs since watched = do
       (thread, retries) <- atomically $ do
         queue <- readTVar jobs
@@ -70,15 +77,19 @@ withReconciliation connection registry sink action = do
           recent fields = fromMaybe False $ parseMaybe (\o -> do
             stamp <- o .:? "completedAt" :: Parser (Maybe Integer)
             pure (maybe False (>= since) stamp)) fields
-          updated = if null active then (if null finished && retries > 1 then watched else Map.delete thread watched)
-            else Map.insert thread active (if Map.size watched >= 128 then Map.deleteMin watched else watched)
+          watchLimit = not (null active) && Map.size watched >= 128 && Map.notMember thread watched
+          updated
+            | null active = if null finished && retries > 1 then watched else Map.delete thread watched
+            | watchLimit = watched
+            | otherwise = Map.insert thread active watched
       now <- getCurrentTime
       atomically $ do
+        when watchLimit dropped
         forM_ facts $ \(_, signal, _) -> case signal of
-          Turn _ _ "inProgress" -> pushSignal sink now signal
+          Turn _ _ "inProgress" -> publish now signal
           _ -> pure ()
-        mapM_ (pushSignal sink now) finished
+        mapM_ (publish now) finished
       when (null finished && retries > 1) $ do
         threadDelay 250000
-        atomically (modifyTVar' jobs (add thread (retries - 1)))
+        atomically (scheduleJob jobs thread (retries - 1))
       loop jobs since updated

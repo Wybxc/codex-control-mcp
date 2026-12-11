@@ -1,6 +1,7 @@
+{-# LANGUAGE DeriveAnyClass #-}
 module CodexEvents
-  ( EventType (..), eventName, eventDefinitions, declared, compatible, compileEvents, EventCatalog
-  , Capture (..), Signal (..), project, historyTurn, statusSignal
+  ( EventType (..), eventName, eventDefinitions, declared, compatible, capabilities, Support, supports, legacySupport, grant, allows, compileEvents, EventCatalog
+  , Capture (..), Ingress, Signal (..), project, historyTurn, statusSignal
   , Observation (..), observation, eventKey, eventFields
   , Filter, filterFor, accepts, safeId
   ) where
@@ -19,6 +20,7 @@ import Data.Text (Text)
 import Data.Time.Clock (UTCTime)
 import qualified Data.Text as T
 import qualified Data.Vector as V
+import GHC.Generics (Generic)
 import JsonRpc
 import Schema (discoverServerParams)
 import SchemaDocument
@@ -38,24 +40,51 @@ instance FromJSON EventType where
   parseJSON = withText "event name" $ \name ->
     maybe (fail "Unknown event") pure (lookup name [(eventName e, e) | e <- [minBound .. maxBound]])
 
-data Rule = Rule !ClosedSchema !(Object -> Parser Signal) ![EventType]
+data Support = Support
+  { statuses :: ![Text], kinds :: ![Text], items :: ![Text] }
+  deriving (Eq, Show, Generic, FromJSON, ToJSON)
+
+supports :: Support -> Support -> Bool
+supports candidate required = and
+  [ all (`elem` statuses candidate) (statuses required), all (`elem` kinds candidate) (kinds required)
+  , all (`elem` items candidate) (items required) ]
+
+data Rule = Rule !(Object -> Parser Signal) ![EventType] ![Text]
 data EventCatalog = EventCatalog !(Set.Set EventType) !(Map.Map (Bool, Text) Rule)
 
 declared :: EventCatalog -> Set.Set EventType
 declared (EventCatalog names _) = names
 
 compatible :: EventCatalog -> Set.Set EventType
-compatible (EventCatalog _ rules) = Set.filter available projected
-  where
-    projected = Set.fromList [event | Rule _ _ events <- Map.elems rules, event <- events]
-    available Progress = all (\m -> Map.member (False, m) rules) ["item/completed", "turn/plan/updated"]
-    available NeedsAttention = Map.member (False, "thread/status/changed") rules
-    available _ = True
+compatible = Map.keysSet . capabilities
 
+capabilities :: EventCatalog -> Map.Map EventType Support
+capabilities (EventCatalog _ rules) = Map.fromList $
+  [(Started, legacySupport Started) | Map.member (False, "turn/started") rules] ++
+  [(Finished, Support ending [] []) | not (null ending)] ++
+  [(NeedsAttention, Support [] attention []) | not (null attention)] ++
+  [(Progress, Support [] progress itemCompleted) | not (null progress)] ++
+  [(NativeItemStarted, Support [] ["item_started"] itemStarted) | not (null itemStarted)]
+  where
+    values method = case Map.lookup (False, method) rules of
+      Just (Rule _ _ permitted) -> permitted
+      Nothing -> []
+    ending = values "turn/completed"
+    itemStarted = values "item/started"
+    itemCompleted = values "item/completed"
+    progress = ["plan_updated" | Map.member (False, "turn/plan/updated") rules] ++
+               ["item_completed" | not (null itemCompleted)]
+    kindsDeclared = values "thread/status/changed" ++
+      [kind | ((True,_), Rule _ events permitted) <- Map.toList rules,
+              NeedsAttention `elem` events, kind <- permitted]
+    attention = filter (`elem` kindsDeclared) attentionKinds
+
+type Ingress = UTCTime -> Signal -> STM ()
 data Capture = Capture
-  { setCatalog :: Maybe EventCatalog -> STM ()
-  , pushSignal :: UTCTime -> Signal -> STM ()
+  { beginCapture :: EventCatalog -> STM (Ingress, STM ())
+  , reconciliationDrop :: STM ()
   }
+
 data Signal
   = Turn !Text !Text !Text
   | Item !EventType !Text !Text !Text !Text
@@ -65,41 +94,67 @@ data Signal
   | Resolved !Text !RequestId
   deriving (Eq, Show)
 
--- Paths are checked before publication, including the fields inside the native
--- tagged unions. Values still have to pass the closed upstream schema at ingress.
+-- Validate only the fields the projections read. Each item type must have
+-- its own declared tag and string ID in the same upstream variant.
 compileEvents :: Documents -> (EventCatalog, [Text])
 compileEvents docs = (EventCatalog sourceEvents rules, problems)
   where
     sources = [(request, file, discoverServerParams docs file) | (request, file) <-
       [(False, "ServerNotification.json"), (True, "ServerRequest.json")]]
-    compile request declared (method, pathSamples, parser, eventTypes) =
-      case [entry | (name, entry) <- declared, name == method] of
+    compile request declaredMethods (method, pathSamples, parser, eventTypes) =
+      case [entry | (name, entry) <- declaredMethods, name == method] of
         [] -> Left (method <> " absent")
-        [(location, raw)] -> case closeSchema docs location raw of
-          Right schema | all (\(path, sample) -> fieldCompatible 24 location raw path sample) pathSamples ->
-            Right ((request, method), Rule schema parser eventTypes)
-          _ -> Left (method <> " is incompatible with the event projection")
+        [(location, raw)] ->
+          let checks samples = all (\(path, sample) -> fieldCompatible location raw path sample) samples
+              permitted = case method of
+                "item/started" -> itemVariants location raw
+                "item/completed" -> itemVariants location raw
+                "turn/completed" -> filter (\label -> checks [(["turn","status"], String label)]) terminal
+                "thread/status/changed" -> [kind | (flag, kind) <- flags, checks [(["status","activeFlags","[]"], String flag)]]
+                _ -> maybe [] pure (lookup method callbacks)
+              partial = method `elem` ["item/started", "item/completed", "turn/completed", "thread/status/changed"]
+          in if checks pathSamples && (not partial || not (null permitted))
+            then Right ((request, method), Rule parser eventTypes permitted)
+            else Left (method <> " is incompatible with the event projection")
         _ -> Left (method <> " has duplicate declarations")
-    fieldCompatible :: Int -> FilePath -> Value -> [Key.Key] -> Value -> Bool
-    fieldCompatible n location raw path sample
-      | n <= 0 = False
-      | otherwise = case resolve docs location raw of
-          Right (file, value@(Object o)) -> case path of
-            [] -> case closeSchema docs file value of
-              Right c -> case validateSchema c sample of Valid _ -> True; _ -> False
-              Left _ -> False
-            key : rest -> any (\node -> fieldCompatible (n - 1) file node rest sample) (field key o)
-              || any (\node -> fieldCompatible (n - 1) file node path sample) (alternatives o)
+    fieldCompatible location raw path sample =
+      any (\(file, value) -> case closeSchema docs file value of
+        Right c -> case validateSchema c sample of Valid _ -> True; _ -> False
+        Left _ -> False) (fieldNodes 24 location raw path)
+    itemVariants location raw = filter (\kind -> any (candidate kind) variants) itemTypes
+      where
+        variants = concatMap (uncurry (variantsOf 16)) (fieldNodes 24 location raw ["item"])
+        candidate kind (file, value) =
+          fieldCompatible file value ["id"] (String "example") &&
+          fieldCompatible file value ["type"] (String kind) && tagged file value
+        tagged file value = any tagLeaf (fieldNodes 12 file value ["type"])
+        tagLeaf (file, rawTag) = case resolve docs file rawTag of
+          Right (_, Object o) -> KM.member "const" o || KM.member "enum" o
           _ -> False
+    fieldNodes :: Int -> FilePath -> Value -> [Key.Key] -> [(FilePath, Value)]
+    fieldNodes n location raw path
+      | n <= 0 = []
+      | otherwise = case resolve docs location raw of
+          Right (file, value) | null path -> [(file, value)]
+          Right (file, Object o) | key : rest <- path ->
+            concatMap (\node -> fieldNodes (n - 1) file node rest) (field key o)
+              ++ concatMap (\node -> fieldNodes (n - 1) file node path) (alternatives o)
+          _ -> []
+    variantsOf :: Int -> FilePath -> Value -> [(FilePath, Value)]
+    variantsOf n location raw = case resolve docs location raw of
+      Right (file, value@(Object o)) | n > 0 -> case alternatives o of
+        [] -> [(file, value)]
+        branches -> concatMap (variantsOf (n - 1) file) branches
+      _ -> []
     field "[]" o = maybe [] pure (KM.lookup "items" o)
     field key o = case KM.lookup "properties" o of
       Just (Object fields) -> maybe [] pure (KM.lookup key fields)
       _ -> []
-    alternatives o = [branch | key <- ["oneOf", "anyOf", "allOf"], Just (Array xs) <- [KM.lookup key o],
+    alternatives o = [branch | key <- ["oneOf", "anyOf"], Just (Array xs) <- [KM.lookup key o],
                             branch <- V.toList xs]
     results = concatMap (\(request, file, declarations) -> case declarations of
       Left _ -> [Left (T.pack file <> " unavailable or incompatible")]
-      Right declared -> map (compile request declared) (if request then requestPolicy else notificationPolicy)) sources
+      Right native -> map (compile request native) (if request then requestPolicy else notificationPolicy)) sources
     sourceEvents = Set.fromList [event | (request, _, Right methods) <- sources,
       (method, _, _, events) <- if request then requestPolicy else notificationPolicy,
       any ((== method) . fst) methods, event <- events]
@@ -111,34 +166,36 @@ type Policy = (Text, [([Key.Key], Value)], Object -> Parser Signal, [EventType])
 notificationPolicy :: [Policy]
 notificationPolicy =
   [ ("turn/started", turnShape "inProgress", turnSignal ["inProgress"], [Started])
-  , ("turn/completed", concatMap turnShape terminal, turnSignal terminal, [Finished])
+  , ("turn/completed", threadKey ++ [(["turn", "id"], String "example")], turnSignal terminal, [Finished])
   , ("item/started", itemShape, itemSignal NativeItemStarted, [NativeItemStarted])
   , ("item/completed", itemShape, itemSignal Progress, [Progress])
   , ("turn/plan/updated", keys ++ [(["plan", "[]", "status"], String label) | label <- planStates], parsePlan, [Progress])
-  , ("thread/status/changed", threadKey ++ [(["status","type"], String "active"),
-        (["status","activeFlags","[]"], String "waitingOnApproval"),
-        (["status","activeFlags","[]"], String "waitingOnUserInput")], parseStatus, [NeedsAttention])
+  , ("thread/status/changed", threadKey ++ [(["status","type"], String "active")], parseStatus, [NeedsAttention])
   , ("serverRequest/resolved", threadKey, \o -> Resolved <$> ident o "threadId" <*> (o .: "requestId" >>= boundedRequestId), [])
   ]
   where
     turnShape label = threadKey ++ [(["turn", "id"], String "example"), (["turn", "status"], String label)]
-    itemShape = keys ++ [(["item","id"], String "example")]
-      ++ [(["item", "type"], String kind) | kind <- itemTypes]
+    itemShape = keys
 
 requestPolicy :: [Policy]
 requestPolicy =
   [ (method, threadKey, pending kind, [NeedsAttention])
-  | (method, kind) <-
-      [ ("item/commandExecution/requestApproval", "approval"), ("item/fileChange/requestApproval", "approval")
-      , ("item/permissions/requestApproval", "approval"), ("item/tool/requestUserInput", "user_input")
-      , ("mcpServer/elicitation/request", "user_input")
-      ]
+  | (method, kind) <- callbacks
   ]
   where
     pending kind o = do
       thread <- ident o "threadId"
       turn <- o .:? "turnId" >>= traverse safeId
       pure (Callback thread turn kind RequestIdNull)
+
+callbacks, flags :: [(Text, Text)]
+callbacks =
+  [ ("item/commandExecution/requestApproval", "approval"), ("item/fileChange/requestApproval", "approval")
+  , ("item/permissions/requestApproval", "approval"), ("item/tool/requestUserInput", "user_input")
+  , ("mcpServer/elicitation/request", "user_input")
+  ]
+flags = [("waitingOnApproval", "approval"), ("waitingOnUserInput", "user_input")]
+
 
 threadKey, keys :: [([Key.Key], Value)]
 threadKey = [(["threadId"], String "example")]
@@ -205,8 +262,8 @@ parseStatus o = do
 readFlags :: Text -> Object -> Parser Signal
 readFlags thread status = do
   tag <- status .: "type" >>= oneOf ["active", "idle", "notLoaded", "systemError"]
-  flags <- status .:? "activeFlags" .!= ([] :: [Text])
-  pure (Flags thread (mapMaybe (\k -> lookup k [("waitingOnApproval", "approval"), ("waitingOnUserInput", "user_input")]) flags) (tag == "active"))
+  active <- status .:? "activeFlags" .!= ([] :: [Text])
+  pure (Flags thread (mapMaybe (`lookup` flags) active) (tag == "active"))
 
 statusSignal :: Text -> Value -> Maybe Signal
 statusSignal thread = parseMaybe (withObject "status" (readFlags thread))
@@ -217,15 +274,16 @@ project (EventCatalog _ rules) message = do
     JsonRpcMessageNotification n -> Just (False, notificationMethod n, notificationParams n, RequestIdNull)
     JsonRpcMessageRequest r -> Just (True, requestMethod r, requestParams r, requestId r)
     _ -> Nothing
-  Rule schema parser _ <- Map.lookup (request, method) rules
-  raw@(Object fields) <- params
+  Rule parser _ permitted <- Map.lookup (request, method) rules
+  Object fields <- params
   value <- parseMaybe parser fields
   actualId <- parseMaybe boundedRequestId rid
-  case validateSchema schema raw of
-    Valid _ -> pure $ case value of
-      Callback thread turn kind _ -> Callback thread turn kind actualId
-      _ -> value
-    _ -> Nothing
+  case value of
+    Item _ _ _ _ kind -> value <$ guard (kind `elem` permitted)
+    Turn _ _ status | method == "turn/completed" -> value <$ guard (status `elem` permitted)
+    Flags thread active running -> pure (Flags thread (filter (`elem` permitted) active) running)
+    Callback thread turn kind _ -> pure (Callback thread turn kind actualId)
+    _ -> pure value
 
 data Observation = Observation !EventType !Text !Object deriving (Eq, Show)
 
@@ -286,13 +344,39 @@ accepts (Filter thread statuses kinds items) observed =
     fields = eventFields observed
     matches key values = null values || maybe False (`elem` map String values) (KM.lookup key fields)
 
-eventDefinitions :: Set.Set EventType -> [Value]
-eventDefinitions available = [definition e | e <- Set.toAscList available]
+legacySupport :: EventType -> Support
+legacySupport Started = Support ["inProgress"] [] []
+legacySupport Finished = Support terminal [] []
+legacySupport NeedsAttention = Support [] attentionKinds []
+legacySupport Progress = Support [] progressKinds itemTypes
+legacySupport NativeItemStarted = Support [] ["item_started"] itemTypes
+
+grant :: EventType -> Support -> Object -> Maybe Support
+grant event available args = do
+  Filter _ requestedStatuses requestedKinds requestedItems <- parseMaybe (filterFor event) args
+  let includeOr use defaults = if null use then defaults else use
+      acceptedKinds = includeOr requestedKinds (kinds available)
+      picksItems = any (`elem` ["item_completed", "item_started"]) acceptedKinds
+      acceptedItems = if picksItems then includeOr requestedItems (items available) else []
+      requested = Support (includeOr requestedStatuses (statuses available)) acceptedKinds acceptedItems
+  guard (supports available requested && (null requestedItems || all (`elem` items available) requestedItems))
+  pure requested
+
+allows :: Support -> Observation -> Bool
+allows scope event = matches "status" (statuses scope) && matches "kind" (kinds scope) && matches "itemType" (items scope)
   where
-    definition event = object
+    matches key permitted = case KM.lookup key (eventFields event) of
+      Nothing -> True
+      Just (String value) -> value `elem` permitted
+      _ -> False
+
+eventDefinitions :: Map.Map EventType Support -> [Value]
+eventDefinitions available = [definition e scope | (e, scope) <- Map.toAscList available]
+  where
+    definition event scope = object
       [ "name" .= eventName event, "description" .= description event, "delivery" .= [String "webhook"]
-      , "inputSchema" .= shape [] [(key, filterSchema event key) | key <- allowed event]
-      , "payloadSchema" .= shape (required event) (payloadFields event)
+      , "inputSchema" .= shape [] [(key, filterSchema scope key) | key <- allowed event, key /= "itemTypes" || not (null (items scope))]
+      , "payloadSchema" .= shape (required event) (payloadFields event scope)
       ]
     description Started = String "A visible Codex turn began."
     description Finished = String "A visible Codex turn ended. Filter by conversation or terminal state."
@@ -300,17 +384,17 @@ eventDefinitions available = [definition e | e <- Set.toAscList available]
     description Progress = String "Opt in to plan count changes or completed items. Item-type filters apply to item events."
     description NativeItemStarted = String "Opt in to observed native item starts. Includes only identifiers and item type."
     filterSchema _ "threadId" = string
-    filterSchema _ "statuses" = many terminal
-    filterSchema NeedsAttention "kinds" = many attentionKinds
-    filterSchema _ "kinds" = many progressKinds
-    filterSchema _ _ = many itemTypes
-    payloadFields event = [("threadId", string), ("turnId", string)] ++ case event of
+    filterSchema scope "statuses" = many (statuses scope)
+    filterSchema scope "kinds" = many (kinds scope)
+    filterSchema scope _ = many (items scope)
+    payloadFields event scope = [("threadId", string), ("turnId", string)] ++ case event of
       Started -> [("status", enum ["inProgress"])]
-      Finished -> [("status", enum terminal)]
-      NeedsAttention -> [("kind", enum attentionKinds), ("source", enum ["thread_status", "server_request"])]
-      Progress -> [("kind", enum progressKinds), ("itemId", string), ("itemType", enum itemTypes),
-        ("planStepsCompleted", count), ("planStepsInProgress", count), ("planStepsTotal", count)]
-      NativeItemStarted -> [("kind", enum ["item_started"]), ("itemId", string), ("itemType", enum itemTypes)]
+      Finished -> [("status", enum (statuses scope))]
+      NeedsAttention -> [("kind", enum (kinds scope)), ("source", enum ["thread_status", "server_request"])]
+      Progress -> [("kind", enum (kinds scope))]
+        ++ [p | "item_completed" `elem` kinds scope, p <- [("itemId", string), ("itemType", enum (items scope))]]
+        ++ [p | "plan_updated" `elem` kinds scope, p <- [("planStepsCompleted", count), ("planStepsInProgress", count), ("planStepsTotal", count)]]
+      NativeItemStarted -> [("kind", enum ["item_started"]), ("itemId", string), ("itemType", enum (items scope))]
     required event = ["threadId" :: Text] ++ case event of
       NeedsAttention -> ["kind", "source"]
       Started -> ["turnId", "status"]
