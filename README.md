@@ -209,3 +209,7 @@ When contributing support for a new Codex control, consider its upstream semanti
 ## License
 
 [Apache License 2.0](LICENSE). Upstream Codex schema fixtures retain their original [license and attribution](test/fixtures/codex-0.175.0/README.md).
+
+## License
+
+[Apache License 2.0](LICENSE). Upstream Codex schema fixtures retain their original [license and attribution](test/fixtures/codex-0.175.0/README.md).
