@@ -1,72 +1,78 @@
-module Mcp (Http (..), HttpEndpoint (..), serveStdio, serveHttp) where
+module Mcp (Http (..), HttpEndpoint (..), serveStdio, serveHttp, serveStdioWithEvents, serveHttpWithEvents) where
 
 import Config (Duration, version)
 import Data.Aeson
 import Data.Aeson.Types (Pair)
-import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
-import Data.List (sortOn)
-import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8)
 import qualified Bridge
 import Daemon (Discovery, experimental)
 import qualified Documentation as Docs
-import qualified MCP.Server as MCP
-import MCP.Server.JsonRpc (JsonRpcError, errorCode, errorMessage)
+import qualified MCP.Events as Events
+import MCP.Webhook (curlPost)
+import qualified MCP.Http as Http
+import qualified MCP.Stdio as Stdio
+import MCP.Runtime
+import MCP.Tools
+import JsonRpc (JsonRpcError, errorCode, errorMessage)
 import McpHttp
 import Bridge (Outcome (..), FailureReason (..))
 import Schema
 import qualified TurnControl as Turn
 
 serveStdio :: Discovery -> Duration -> IO ()
-serveStdio settings duration = do
-  (notifier, source) <- MCP.newMcpNotifier
-  Bridge.withBridge settings (MCP.notifyToolsListChanged notifier) $ \bridge ->
-    MCP.runMcpServerStdioWithConfig
-      MCP.defaultStdioConfig { MCP.stdioNotifications = Just source }
-      serverInfo (handlers settings duration bridge)
+serveStdio settings duration = serveStdioWithEvents settings duration Nothing
+
+serveStdioWithEvents :: Discovery -> Duration -> Maybe FilePath -> IO ()
+serveStdioWithEvents settings duration eventDirectory =
+  let principal = Owner "stdio-owner" in withRuntime settings duration eventDirectory principal $ \runtime ->
+    Stdio.serve runtime principal
 
 serveHttp :: Discovery -> Duration -> Http -> IO ()
-serveHttp settings duration http = do
-  (notifier, source) <- MCP.newMcpNotifier
-  Bridge.withBridge settings (MCP.notifyToolsListChanged notifier) $ \bridge ->
-    runHttp http $ \origins auth ->
-      MCP.mcpApplication
-        MCP.defaultHttpConfig { MCP.httpAllowedOrigins = Just origins
-                              , MCP.httpNotifications = Just source
-                              , MCP.httpAuthorize = auth }
-        serverInfo (handlers settings duration bridge)
+serveHttp settings duration = serveHttpWithEvents settings duration Nothing
 
-serverInfo :: MCP.McpServerInfo
-serverInfo = MCP.McpServerInfo "codex-mcp" version Docs.instructions
+serveHttpWithEvents :: Discovery -> Duration -> Maybe FilePath -> Http -> IO ()
+serveHttpWithEvents settings duration eventDirectory http = runHttp http $ \principal authorize run ->
+  withRuntime settings duration eventDirectory principal $ \runtime ->
+    Http.application runtime authorize >>= run
 
-handlers :: Discovery -> Duration -> Bridge.Bridge -> MCP.McpServerHandlers
-handlers settings duration bridge = MCP.noHandlers { MCP.tools = Just (list, call) }
+withRuntime :: Discovery -> Duration -> Maybe FilePath -> Owner -> (Runtime -> IO ()) -> IO ()
+withRuntime settings duration eventDirectory principal run = case eventDirectory of
+  Nothing -> start Nothing
+  Just path -> Events.withEvents path principal curlPost (start . Just)
   where
-    list _ = sortOn MCP.toolDefinitionName . ([Docs.helpTool, waitTool] ++) . map definition <$> Bridge.listTools bridge
-    call _ name input
+    start events = do
+      signal <- newChanges
+      Bridge.withBridgeEvents settings (Events.capture <$> events) (markChanged signal) $ \bridge ->
+        newRuntime "codex-mcp" version Docs.instructions signal
+          (tools settings duration bridge events : maybe [] (pure . Events.feature) events) >>= run
+
+tools :: Discovery -> Duration -> Bridge.Bridge -> Maybe Events.Events -> Feature
+tools settings duration bridge events = toolFeature list call
+  where
+    list = ([Docs.helpTool, waitTool] ++) . map definition <$> Bridge.listTools bridge
+    call name arguments
       | name == Docs.helpName = do
           snapshot <- Bridge.bridgeSnapshot bridge
+          eventInfo <- traverse Events.diagnostics events
           pure $ case Docs.help (experimental settings) snapshot arguments of
-            Left reason -> Left (MCP.InvalidParams reason)
-            Right content -> succeeded (MCP.toolResult [MCP.ContentText content])
+            Left reason -> Left (invalidParams reason)
+            Right content -> succeeded (textResult (content <> maybe "" ("\n\n" <>) eventInfo))
       | otherwise = remote name arguments
-      where
-        arguments = KM.fromList [(Key.fromText key, value) | (key, value) <- Map.toList input]
     remote name arguments = do
       result <- Bridge.callTool duration bridge name arguments
       pure $ case result of
-        Left Bridge.Unavailable -> succeeded (MCP.toolError "Codex is disconnected. This request was not sent.")
+        Left Bridge.Unavailable -> succeeded (toolError "Codex is disconnected. This request was not sent.")
         Left (Bridge.ObservationCapacity thread) -> succeeded (failureResult (Just thread)
           "The active observation capacity is full. This turn was not submitted." [])
         Left (Bridge.UnexpectedReply thread message) -> succeeded (failureResult thread message [])
-        Left (Bridge.AdmissionFailed (UnknownTool unknown)) -> Left (MCP.UnknownTool unknown)
-        Left (Bridge.AdmissionFailed (IncompatibleControl message)) -> succeeded (MCP.toolError message)
-        Left (Bridge.AdmissionFailed (InvalidArguments message)) -> Left (MCP.InvalidParams message)
-        Left (Bridge.AdmissionFailed ValidationExhausted) -> Left (MCP.InvalidParams "Schema validation exceeded its work limit.")
+        Left (Bridge.AdmissionFailed (UnknownTool unknown)) -> Left (invalidParams ("Unknown tool: " <> unknown))
+        Left (Bridge.AdmissionFailed (IncompatibleControl message)) -> succeeded (toolError message)
+        Left (Bridge.AdmissionFailed (InvalidArguments message)) -> Left (invalidParams message)
+        Left (Bridge.AdmissionFailed ValidationExhausted) -> Left (invalidParams "Schema validation exceeded its work limit.")
         Right (Bridge.CallResult _ (Responded value)) -> succeeded (resultValue value)
         Right (Bridge.CallResult thread (Rejected err)) -> succeeded $
           failureResult thread (errorMessage err)
@@ -78,17 +84,17 @@ handlers settings duration bridge = MCP.noHandlers { MCP.tools = Just (list, cal
         Right (Bridge.CallResult thread (Indeterminate reason)) -> succeeded $
           failureResult thread
             (failureMessage reason <> " Execution outcome is unknown. Check the thread before issuing another request.") []
-    succeeded = Right . MCP.Complete
-    waitTool = MCP.mkToolDefinition Turn.waitName Turn.waitDescription (MCP.schema (MCP.SchemaRaw Turn.waitInputSchema))
-    definition tool = MCP.mkToolDefinition (toolName tool) (toolDescription tool) (MCP.schema (MCP.SchemaRaw fields))
+    succeeded = Right
+    waitTool = Tool Turn.waitName Turn.waitDescription Turn.waitInputSchema
+    definition tool = Tool (toolName tool) (toolDescription tool) fields
       where
         fields | toolName tool == "codex_turn_start" = Turn.startInputSchema tool
                | otherwise = inputSchema (toolCodec tool)
 
-failureResult :: ToJSON a => Maybe a -> Text -> [Pair] -> MCP.ToolResult
+failureResult :: ToJSON a => Maybe a -> Text -> [Pair] -> ToolResult
 failureResult thread message detail =
   (resultValue (object (["message" .= message] ++ ["threadId" .= ident | Just ident <- [thread]] ++ detail)))
-    { MCP.toolResultIsError = True }
+    { isError = True }
 
 rejectionHint :: Text -> JsonRpcError -> Maybe Text
 rejectionHint tool err
@@ -99,9 +105,9 @@ rejectionHint tool err
       Just "Ephemeral threads do not have recoverable history. Use codex_turn_wait on the original bridge connection."
   | otherwise = Nothing
 
-resultValue :: Value -> MCP.ToolResult
-resultValue value = (MCP.toolResult [MCP.ContentText (decodeUtf8 (BL.toStrict (encode value)))])
-  { MCP.toolResultStructured = case value of
+resultValue :: Value -> ToolResult
+resultValue value = (textResult (decodeUtf8 (BL.toStrict (encode value))))
+  { structuredContent = case value of
       Object _ -> Just value
       _ -> Just (object ["result" .= value])
   }

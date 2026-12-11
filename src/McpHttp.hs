@@ -1,19 +1,20 @@
-module McpHttp (Http (..), HttpEndpoint (..), runHttp) where
+module McpHttp (Http (..), HttpEndpoint (..), runHttp, ensurePrivate, checkAncestors) where
 
 import Config (Loopback, Port, bindAddress, portNumber)
 import Control.Concurrent.STM
 import Control.Exception (bracket, onException)
 import Control.Monad (guard, unless, void)
 import Crypto.Hash (Digest, SHA256, hash)
-import Data.Aeson (Value (String))
 import qualified Data.ByteArray as BA
+import qualified Data.ByteArray.Encoding as BE
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAlphaNum, isAscii)
 import Data.String (fromString)
 import Data.Text (Text)
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import MCP.Runtime (Owner (..))
 import Network.HTTP.Types
 import qualified Network.Socket as Socket
 import qualified Network.Wai as Wai
@@ -27,12 +28,13 @@ import System.IO.Error (catchIOError, isDoesNotExistError)
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.IO as PosixIO
 import System.Posix.Signals (Handler (CatchOnce), installHandler, sigTERM)
+import System.Posix.Types (UserID)
 import System.Posix.User (getEffectiveUserID)
 
 data HttpEndpoint = Unix FilePath | LoopbackTCP Loopback Port FilePath
 data Http = Http HttpEndpoint [Text]
 
-runHttp :: Http -> ([Text] -> Maybe (Maybe Text -> IO (Maybe Value)) -> IO Wai.Application) -> IO ()
+runHttp :: Http -> (Owner -> (Wai.Request -> Maybe Owner) -> (Wai.Application -> IO ()) -> IO ()) -> IO ()
 runHttp (Http endpoint origins) build = do
   active <- newTVarIO (0 :: Int)
   let warp = Warp.setInstallShutdownHandler (\stop -> void (installHandler sigTERM (CatchOnce stop) Nothing))
@@ -41,21 +43,20 @@ runHttp (Http endpoint origins) build = do
       bodyLimit = requestSizeLimitMiddleware $
         setOnLengthExceeded (\_ _ _ reply -> sendError reply status413 "MCP request exceeds the body limit") $
         setMaxLengthForRequest (const (pure (Just (1024 * 1024)))) defaultRequestSizeLimitSettings
-      serve auth hosts run = do
-        app <- build origins auth
-        run (checkHost hosts (bodyLimit (admit active app)))
+      serve owner auth hosts run = build owner auth $ \app ->
+        run (checkHost hosts (checkOrigin origins (bodyLimit (admit active app))))
   case endpoint of
     Unix path ->
-      serve Nothing ["localhost"] (\app ->
+      let owner = Owner "unix-owner" in serve owner (const (Just owner)) ["localhost"] (\app ->
         withHttpSocket path (\socket -> Warp.runSettingsSocket warp socket app))
     LoopbackTCP address listenPort tokenFile -> do
-      auth <- tokenAuth <$> readToken tokenFile
+      (owner, auth) <- tokenAuth <$> readToken tokenFile
       let n = portNumber listenPort
           host = bindAddress address
           listener = Warp.setPort n (Warp.setHost (fromString host) warp)
           suffix = B8.pack (':' : show n)
           accepted = ["localhost", "127.0.0.1", "[::1]"]
-      serve (Just auth) (accepted ++ map (<> suffix) accepted) (Warp.runSettings listener)
+      serve owner auth (accepted ++ map (<> suffix) accepted) (Warp.runSettings listener)
 
 readToken :: FilePath -> IO BS.ByteString
 readToken path = bracket open hClose $ \handle -> do
@@ -74,15 +75,23 @@ readToken path = bracket open hClose $ \handle -> do
           PosixIO.fdToHandle fd
         ) `onException` PosixIO.closeFd fd
 
-tokenAuth :: BS.ByteString -> Maybe Text -> IO (Maybe Value)
-tokenAuth secret = authenticate
+tokenAuth :: BS.ByteString -> (Owner, Wai.Request -> Maybe Owner)
+tokenAuth secret = (owner, authorize)
   where
     expected = hash secret :: Digest SHA256
-    authenticate candidate = pure $ do
-      presented <- candidate
-      let received = hash (encodeUtf8 presented) :: Digest SHA256
-      guard (BA.constEq expected received)
-      pure (String "bridge-owner")
+    owner = Owner ("bearer:" <> decodeUtf8 (BE.convertToBase BE.Base16 expected))
+    authorize req = do
+      [authorization] <- pure [v | (k, v) <- Wai.requestHeaders req, k == hAuthorization]
+      presented <- BS.stripPrefix "Bearer " authorization
+      guard (BA.constEq expected (hash presented :: Digest SHA256))
+      pure owner
+
+checkOrigin :: [Text] -> Wai.Middleware
+checkOrigin origins app req reply =
+  case [v | (k, v) <- Wai.requestHeaders req, k == "Origin"] of
+    [] -> app req reply
+    [origin] | origin `elem` map encodeUtf8 origins -> app req reply
+    _ -> sendError reply status403 "Invalid Origin"
 
 ensurePrivate :: String -> (Posix.FileStatus -> Bool) -> Posix.FileStatus -> IO ()
 ensurePrivate label kind info = do
@@ -120,20 +129,21 @@ withHttpSocket path run = do
   where
     fileIdentity info = (Posix.deviceID info, Posix.fileID info)
 
-    checkAncestors owner directory = do
-      info <- Posix.getFileStatus directory
-      let mode = Posix.fileMode info
-          sharedWrite = Posix.intersectFileModes mode
-            (Posix.unionFileModes Posix.groupWriteMode Posix.otherWriteMode)
-          sticky = Posix.intersectFileModes mode 0o1000 /= Posix.nullFileMode
-      unless (Posix.fileOwner info `elem` [0, owner] && (sharedWrite == Posix.nullFileMode || sticky)) $
-        fail "MCP socket ancestors must prevent other users from replacing the private directory"
-      let parent = takeDirectory directory
-      unless (parent == directory) (checkAncestors owner parent)
+checkAncestors :: UserID -> FilePath -> IO ()
+checkAncestors owner directory = do
+  info <- Posix.getFileStatus directory
+  let mode = Posix.fileMode info
+      sharedWrite = Posix.intersectFileModes mode
+        (Posix.unionFileModes Posix.groupWriteMode Posix.otherWriteMode)
+      sticky = Posix.intersectFileModes mode 0o1000 /= Posix.nullFileMode
+  unless (Posix.fileOwner info `elem` [0, owner] && (sharedWrite == Posix.nullFileMode || sticky)) $
+    fail "MCP socket ancestors must prevent other users from replacing the private directory"
+  let parent = takeDirectory directory
+  unless (parent == directory) (checkAncestors owner parent)
 
 checkHost :: [BS.ByteString] -> Wai.Middleware
 checkHost accepted app req reply
-  | Wai.requestHeaderHost req `elem` map Just accepted = app req reply
+  | [value] <- [v | (k, v) <- Wai.requestHeaders req, k == hHost], value `elem` accepted = app req reply
   | otherwise = sendError reply status400 "Invalid Host header"
 
 -- QSem waits when full. Ingress needs an atomic, nonblocking admission

@@ -1,9 +1,11 @@
 module Bridge
-  ( Bridge, BridgeError (..), CallResult (..), MethodAvailability (..), Outcome (..), FailureReason (..), withBridge, listTools, callTool, inspect
+  ( Bridge, BridgeError (..), CallResult (..), MethodAvailability (..), Outcome (..), FailureReason (..), withBridge, withBridgeEvents, listTools, callTool, inspect
   , BridgeSnapshot (..), bridgeSnapshot
   , schemaReportFromDirectory, inspectSchema
   ) where
 
+import qualified CodexEvents as Events
+import CodexReconcile (withReconciliation)
 import Config (Duration)
 import Control.Concurrent.Async (link, withAsync)
 import Control.Concurrent.STM
@@ -14,11 +16,13 @@ import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.IORef
 import Data.List (find)
+import Data.Foldable (for_)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import MCP.Server.JsonRpc (errorCode, notificationMethod)
+import Data.Time.Clock (getCurrentTime)
+import JsonRpc (errorCode, notificationMethod)
 import qualified Network.WebSockets as WS
 import System.IO (hPutStrLn, stderr)
 import Daemon
@@ -32,7 +36,7 @@ import TurnObserver
 
 newtype Bridge = Bridge (TVar BridgeState)
 data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
-data Catalog = Catalog Binary Text Compilation
+data Catalog = Catalog Binary Text Compilation (Maybe (Events.EventCatalog, [Text]))
 data LiveConnection = LiveConnection Connection Catalog
 
 data BridgeSnapshot
@@ -46,12 +50,12 @@ bridgeSnapshot (Bridge state) = atomically $ do
   case current of
     Starting -> pure StartingSnapshot
     Offline cache -> pure (OfflineSnapshot (summary <$> cache))
-    Online (LiveConnection connection catalog@(Catalog _ actual compilation)) -> do
+    Online (LiveConnection connection catalog@(Catalog _ actual compilation _)) -> do
       open <- connectionOpen connection
       if open then OnlineSnapshot actual compilation <$> methodAvailability connection
               else pure (OfflineSnapshot (Just (summary catalog)))
   where
-    summary (Catalog _ actual compilation) = (actual, compilation)
+    summary (Catalog _ actual compilation _) = (actual, compilation)
 
 data BridgeError
   = Unavailable
@@ -63,7 +67,10 @@ data BridgeError
 data CallResult = CallResult (Maybe ThreadId) (Outcome Value)
 
 withBridge :: Discovery -> IO () -> (Bridge -> IO a) -> IO a
-withBridge settings publishChanged run = do
+withBridge settings = withBridgeEvents settings Nothing
+
+withBridgeEvents :: Discovery -> Maybe Events.Capture -> IO () -> (Bridge -> IO a) -> IO a
+withBridgeEvents settings eventCapture publishChanged run = do
   state <- newTVarIO Starting
   withAsync (supervise state Nothing defaultRetryStatus) $ \supervisor -> do
     link supervisor
@@ -72,7 +79,7 @@ withBridge settings publishChanged run = do
     supervise state previousError retryStatus = do
       previous <- cachedCatalog <$> readTVarIO state
       published <- newIORef False
-      attempt <- tryJust synchronous $ withValidatedConnection settings previous $ \live@(LiveConnection connection catalog) actual ->
+      attempt <- tryJust synchronous $ withValidatedConnection settings eventCapture previous $ \live@(LiveConnection connection catalog) actual ->
         mask_ $ do
           atomically $ do
             open <- connectionOpen connection
@@ -119,25 +126,38 @@ registryOf :: Catalog -> Registry
 registryOf = executableRegistry . compilationOf
 
 compilationOf :: Catalog -> Compilation
-compilationOf (Catalog _ _ compilation) = compilation
+compilationOf (Catalog _ _ compilation _) = compilation
 
 interfaceChanged :: Maybe Catalog -> Catalog -> Bool
 interfaceChanged Nothing catalog = not (null (registryTools (registryOf catalog)))
-interfaceChanged (Just old@(Catalog oldBinary _ _)) new@(Catalog newBinary _ _) =
+interfaceChanged (Just old@(Catalog oldBinary _ _ _)) new@(Catalog newBinary _ _ _) =
   oldBinary /= newBinary && not (sameToolInterface (registryOf old) (registryOf new))
 
 logLine :: Text -> IO ()
 logLine = TIO.hPutStrLn stderr . ("codex-mcp: " <>)
 
-withValidatedConnection :: Discovery -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
-withValidatedConnection settings cache use = do
+withValidatedConnection :: Discovery -> Maybe Events.Capture -> Maybe Catalog -> (LiveConnection -> Text -> IO ()) -> IO ()
+withValidatedConnection settings observer cache use = do
   daemon <- discover settings
   connect settings daemon $ \connection verified -> do
     let identity = daemonIdentity verified
     catalog <- case cache of
-      Just previous@(Catalog cached _ _) | cached == identity -> pure previous
-      _ -> Catalog identity (daemonVersion verified) <$> withSchemaDocuments settings verified compileCatalog
-    use (LiveConnection connection catalog) (daemonVersion verified)
+      Just previous@(Catalog cached _ _ _) | cached == identity -> pure previous
+      _ -> withSchemaDocuments settings verified $ \documents -> do
+        compilation <- compileCatalog documents
+        pure (Catalog identity (daemonVersion verified) compilation (Events.compileEvents documents <$ observer))
+    let run = use (LiveConnection connection catalog) (daemonVersion verified)
+    case (observer, catalog) of
+      (Just destination, Catalog _ _ _ (Just (eventCatalog, diagnostics))) -> do
+        for_ diagnostics (logLine . ("event source: " <>))
+        withReconciliation connection (registryOf catalog) destination $ \schedule -> do
+          atomically $ do
+            Events.setCatalog destination (Just eventCatalog)
+            setIngress connection $ \message -> for_ (Events.project eventCatalog message) $ \signal -> do
+              now <- getCurrentTime
+              atomically (Events.pushSignal destination now signal >> schedule signal)
+          run `finally` atomically (Events.setCatalog destination Nothing >> setIngress connection (const (pure ())))
+      _ -> run
 
 awaitReady :: TVar BridgeState -> STM BridgeState
 awaitReady state = do

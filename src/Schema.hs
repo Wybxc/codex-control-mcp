@@ -4,6 +4,7 @@ module Schema
   , Compilation, compileCatalog, executableRegistry, catalogReport, catalogDiagnostics
   , Selection (..), controlSelection
   , ParamCodec, inputSchema, decodeArguments, directObjectCodec
+  , discoverServerParams
   , AdmittedRequest, CallError (..), admit, admitObject, requestParts
   ) where
 
@@ -169,11 +170,13 @@ catalogDiagnostics (Compilation (Registry tools) entries) =
     count = T.pack . show
 
 discoverMethods :: Documents -> Either String [DiscoveredMethod]
-discoverMethods docs = do
-  let file = "ClientRequest.json"
+discoverMethods docs = discoverWireMethods docs "ClientRequest.json"
+
+discoverWireMethods :: Documents -> FilePath -> Either String [DiscoveredMethod]
+discoverWireMethods docs file = do
   root <- lookupTarget docs (file, [])
   (variantFile, union) <- resolve docs file root
-  variants <- parseEither (withObject file requestVariants) union
+  variants <- parseEither (withObject file (requestVariants . envelopeMetadata)) union
   forM variants $ \variant -> do
     (location, value) <- resolve docs variantFile variant
     envelope <- parseEither (withObject "RPC envelope" pure) value
@@ -183,6 +186,18 @@ discoverMethods docs = do
     let name = toolNameFor method
         checkMethod = parseEither (withObject "RPC method" checkMethodShape) methodValue
     pure (DiscoveredMethod method name location envelope checkMethod)
+  where
+    -- Codex annotates the notification union with common timestamp properties.
+    envelopeMetadata | file == "ServerNotification.json" = KM.delete "properties"
+                     | otherwise = id
+
+discoverServerParams :: Documents -> FilePath -> Either String [(Text, (FilePath, Value))]
+discoverServerParams docs file = do
+  methods <- discoverWireMethods docs file
+  fmap concat $ forM methods $ \method -> do
+    methodSchemaCheck method
+    properties <- parseEither (.: "properties") (rpcEnvelope method)
+    pure [(methodText (rpcMethod method), (rpcLocation method, raw)) | Just raw <- [KM.lookup "params" properties]]
 
 requestVariants :: Object -> Parser [Value]
 requestVariants o = do

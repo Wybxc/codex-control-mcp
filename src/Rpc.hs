@@ -1,6 +1,6 @@
 module Rpc
   ( RpcWire (..), RpcEvent (..), Outcome (..), FailureReason (..)
-  , Connection, withConnection, connectionOpen, turnObserver
+  , Connection, withConnection, setIngress, connectionOpen, turnObserver
   , MethodAvailability (..), methodAvailability
   , initialize, initialized, dispatch, encodeCodex, decodeCodex
   ) where
@@ -9,15 +9,14 @@ import Config (Duration, microseconds, version)
 import Control.Concurrent.Async (race_, withAsync)
 import Control.Concurrent.STM
 import Control.Exception (finally, mask)
-import Control.Monad (forM_, forever, when)
+import Control.Monad (forM_, forever)
 import Data.Aeson
-import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (parseEither)
 import qualified Data.ByteString.Lazy as BL
 import qualified Data.IntMap.Strict as Pending
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
-import MCP.Server.JsonRpc
+import JsonRpc
 import Schema (AdmittedRequest, requestParts)
 import System.Timeout (timeout)
 import TurnObserver (Observer, newObserver, observeMessage)
@@ -43,6 +42,7 @@ data Connection = Connection
   , outgoing :: TBQueue Outgoing
   , events :: TBQueue RpcEvent
   , turnObserver :: Observer
+  , ingress :: TVar (JsonRpcMessage -> IO ())
   , availability :: TVar (Map.Map Text MethodAvailability)
   }
 
@@ -56,56 +56,22 @@ data Pending = Queued Text (Maybe Value) Reply | Claimed Text Reply
 data Outgoing = SendRequest Int | SendNotification JsonRpcNotification (TMVar ())
 
 encodeCodex :: JsonRpcMessage -> BL.ByteString
-encodeCodex = encode . wireValue
-  where
-    optional k = maybe [] (pure . (k .=))
-    wireValue (JsonRpcMessageRequest req) = object $
-      ["id" .= requestId req, "method" .= requestMethod req] ++ optional "params" (requestParams req)
-    wireValue (JsonRpcMessageNotification note) = object $
-      ["method" .= notificationMethod note] ++ optional "params" (notificationParams note)
-    wireValue (JsonRpcMessageResponse response) = object $
-      ["id" .= responseId response] ++ optional "result" (responseResult response)
-        ++ optional "error" (responseError response)
+encodeCodex = encode . wireValue False
 
 decodeCodex :: BL.ByteString -> Either String JsonRpcMessage
-decodeCodex bytes = eitherDecode bytes >>= parseEither (withObject "Codex JSON-RPC message" parseMessage)
-  where
-    parseMessage fields = do
-      when (maybe False (/= String "2.0") (KM.lookup "jsonrpc" fields)) $
-        fail "Unexpected JSON-RPC version"
-      let params = KM.lookup "params" fields
-          result = KM.lookup "result" fields
-          err = KM.lookup "error" fields
-          responseFields = result /= Nothing || err /= Nothing
-          identifier = do
-            i <- fields .: "id"
-            when (i == RequestIdNull) (fail "Null Codex ID")
-            pure i
-      case (KM.member "method" fields, KM.member "id" fields) of
-        (True, hasId) -> do
-          when responseFields (fail "Method messages cannot carry a response")
-          method <- fields .: "method"
-          if hasId
-            then JsonRpcMessageRequest . (\i -> JsonRpcRequest "2.0" i method params) <$> identifier
-            else pure (JsonRpcMessageNotification (makeNotification method params))
-        (False, True) -> do
-          when (params /= Nothing) (fail "Responses cannot carry parameters")
-          i <- identifier
-          case (result, err) of
-            (Just value, Nothing) -> pure (JsonRpcMessageResponse (makeSuccessResponse i value))
-            (Nothing, Just errorObject) -> JsonRpcMessageResponse . makeErrorResponse i <$>
-              withObject "Codex JSON-RPC error" (\o -> JsonRpcError <$> o .: "code" <*> o .: "message" <*> pure (KM.lookup "data" o)) errorObject
-            _ -> fail "Expected exactly one result or error"
-        _ -> fail "Expected a method or response ID"
+decodeCodex bytes = eitherDecode bytes >>= parseEither (parseMessage False)
 
 -- Reconnects always allocate new queues and a new pending request table.
 withConnection :: RpcWire -> (RpcEvent -> IO ()) -> (Connection -> IO ()) -> IO ()
 withConnection wire report run = do
   connection <- atomically $ Connection <$> newTVar (Just Pending.empty) <*> newTVar 1
-                         <*> newTBQueue 64 <*> newTBQueue 128 <*> newObserver <*> newTVar Map.empty
+                         <*> newTBQueue 64 <*> newTBQueue 128 <*> newObserver <*> newTVar (const (pure ())) <*> newTVar Map.empty
   let workers = race_ (reader wire connection) (writer wire connection) `finally` atomically (disconnectAll connection)
       reports = forever (atomically (readTBQueue (events connection)) >>= report)
   withAsync reports $ \_ -> race_ workers (run connection)
+
+setIngress :: Connection -> (JsonRpcMessage -> IO ()) -> STM ()
+setIngress = writeTVar . ingress
 
 connectionOpen :: Connection -> STM Bool
 connectionOpen connection = maybe False (const True) <$> readTVar (pending connection)
@@ -166,7 +132,7 @@ claimRequest connection i = do
   case active of
     Just current | Just (Queued method params reply) <- Pending.lookup i current -> do
       writeTVar (pending connection) (Just (Pending.insert i (Claimed method reply) current))
-      pure (Just (JsonRpcRequest "2.0" (RequestIdNumber i) method params))
+      pure (Just (JsonRpcRequest (RequestIdNumber i) method params))
     _ -> pure Nothing
 
 -- Only a claimed request may have a reply. Removing ownership and publishing
@@ -230,13 +196,16 @@ reader :: RpcWire -> Connection -> IO ()
 reader wire connection = forever $ do
   decoded <- decodeCodex <$> receive wire
   message <- either (const (fail "Invalid Codex JSON-RPC message")) pure decoded
-  atomically $ case message of
+  case message of
     JsonRpcMessageResponse response | RequestIdNumber i <- responseId response ->
-      resolveRequest connection i (maybe (Responded (maybe Null id (responseResult response))) Rejected (responseError response))
-    -- A response can resolve a callback for every client in a shared session.
+      atomically (resolveRequest connection i (either Rejected Responded (responseOutcome response)))
     -- Leave approvals, credentials and unknown requests to the owning client.
-    JsonRpcMessageRequest _ -> observeMessage (turnObserver connection) message >> publish DeferredServerRequest
-    JsonRpcMessageNotification note -> observeMessage (turnObserver connection) message >> publish (Notification note)
+    JsonRpcMessageRequest _ -> observe message DeferredServerRequest
+    JsonRpcMessageNotification note -> observe message (Notification note)
     _ -> pure ()
   where
+    observe message event = do
+      atomically (observeMessage (turnObserver connection) message >> publish event)
+      consume <- readTVarIO (ingress connection)
+      consume message
     publish event = writeTBQueue (events connection) event `orElse` pure ()

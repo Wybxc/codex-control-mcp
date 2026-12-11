@@ -22,7 +22,7 @@ import Data.Maybe (isJust)
 import qualified Data.Sequence as Seq
 import Data.Text (Text)
 import qualified Data.Text as T
-import MCP.Server.JsonRpc
+import JsonRpc
 
 newtype ThreadId = ThreadId Text deriving stock (Eq, Ord, Show)
   deriving newtype (FromJSON, ToJSON)

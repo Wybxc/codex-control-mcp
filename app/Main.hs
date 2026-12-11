@@ -12,7 +12,7 @@ import Options.Applicative
 import System.Exit (die)
 
 data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource
-data ServeConfig = ServeConfig Discovery Transport Duration
+data ServeConfig = ServeConfig Discovery Transport Duration (Maybe FilePath)
 data Transport = Stdio | Http Mcp.Http
 data SchemaSource = LocalBundle FilePath | LiveDaemon Discovery
 
@@ -29,9 +29,9 @@ run (Status settings) =
 run (ListSchema source) = case source of
   LocalBundle directory -> Bridge.schemaReportFromDirectory directory >>= BL.putStrLn . encode
   LiveDaemon settings -> Bridge.inspectSchema settings (BL.putStrLn . encode)
-run (Serve (ServeConfig settings transport duration)) = case transport of
-  Stdio -> Mcp.serveStdio settings duration
-  Http http -> Mcp.serveHttp settings duration http
+run (Serve (ServeConfig settings transport duration events)) = case transport of
+  Stdio -> Mcp.serveStdioWithEvents settings duration events
+  Http http -> Mcp.serveHttpWithEvents settings duration events http
 
 commands :: Parser Command
 commands = hsubparser
@@ -54,7 +54,8 @@ serve = hsubparser
  <> command "http" (info (helper <*> withTransport (Http <$> http)) (progDesc "Serve Streamable HTTP"))
   )
   where
-    withTransport transport = Serve <$> (ServeConfig <$> discovery <*> transport <*> timeoutOption)
+    withTransport transport = Serve <$> (ServeConfig <$> discovery <*> transport <*> timeoutOption <*> eventsOption)
+    eventsOption = optional (path "private-events-state" "DIR" "Enable webhooks for this single trusted account, with state in an owner-only directory")
     timeoutOption = option (auto >>= either readerError pure . seconds)
       (long "rpc-timeout" <> metavar "SECONDS" <> value defaultTimeout <> help "RPC response deadline (default 30 seconds)")
     http = Mcp.Http <$> endpoint
