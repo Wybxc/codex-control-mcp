@@ -4,7 +4,7 @@ import Bridge (BridgeSnapshot (..))
 import Control.Concurrent (yield)
 import Control.Concurrent.Async (Async, asyncThreadId, cancel, mapConcurrently, wait, waitCatch, withAsync)
 import Control.Concurrent.STM hiding (check)
-import Control.Monad (forM_, replicateM)
+import Control.Monad (forM_, replicateM, void)
 import Data.Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
@@ -29,6 +29,7 @@ import System.Timeout (timeout)
 import Test.Tasty hiding (after)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import qualified Test.Tasty.QuickCheck as QC
+import qualified TurnControl as TurnControl
 import qualified TurnObserver as Turn
 
 main :: IO ()
@@ -68,6 +69,9 @@ main = defaultMain $ testGroup "bridge"
       , localTest "disconnect cleanup, new session and no replay" testDisconnect
       , localTest "pending admissions are bounded" testCapacity
       , localTest "turn events race with acknowledgement, remain isolated and survive timeout" testTurnObservation
+      , localTest "active watches survive cache pressure and completed answers can arrive late" testTurnRetention
+      , localTest "an acknowledged turn survives immediate disconnect at either wait budget" testAcknowledgedDisconnect
+      , localTest "a bounded history search does not repeat its pages" testHistoryHorizon
       , localTest "backend capabilities are definitive only for this connection" testCapabilities
       ]
   ]
@@ -800,7 +804,7 @@ testTurnObservation = do
     let observer = turnObserver connection
         deliver bytes = atomically (writeTQueue rx (Right bytes))
         thread text = expectRight (eitherDecode (encode (String text)))
-        view key = atomically $ Turn.renderTurn key Turn.Snapshot <$> Turn.readTurn observer key <*> pure Nothing
+        view key = atomically $ Turn.renderTurn key Turn.Snapshot Turn.Observing <$> Turn.readTurn observer key <*> pure Nothing
         waitReady key = atomically $ do
           current <- Turn.readTurn observer key >>= maybe retry pure
           maybe retry pure (Turn.observationReady current)
@@ -814,18 +818,19 @@ testTurnObservation = do
     y <- thread "y"
     let first = Turn.TurnKey a x
         second = Turn.TurnKey b y
-    Turn.watchSubmission observer a $ Turn.watchSubmission observer b $ do
+    void $ Turn.watchSubmission observer a $ \firstSubmission -> Turn.watchSubmission observer b $ \_ -> do
       deliver "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"b\",\"turn\":{\"id\":\"y\",\"status\":\"inProgress\",\"items\":[]}}}"
       deliver "{\"id\":\"approval\",\"method\":\"item/fileChange/requestApproval\",\"params\":{\"threadId\":\"b\",\"turnId\":\"y\",\"itemId\":\"i\"}}"
       waitReady second >>= (@?= Turn.NeedsAttention)
       view second >>= \v -> field v "action" @?= Just (String "Open this thread in an official Codex client to respond.")
       atomically (isEmptyTQueue tx) >>= assertBool "Observer wrote a callback response"
       deliver "{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"b\",\"requestId\":\"approval\"}}"
-      deliver "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"a\",\"turnId\":\"x\",\"item\":{\"type\":\"agentMessage\",\"text\":\"answer A\",\"phase\":\"final_answer\"}}}"
+      deliver "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"a\",\"turnId\":\"x\",\"item\":{\"type\":\"agentMessage\",\"id\":\"answer-a\",\"text\":\"answer A\",\"phase\":\"final_answer\"}}}"
       deliver "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"a\",\"turn\":{\"id\":\"x\",\"status\":\"completed\",\"items\":[]}}}"
       waitReady first >>= (@?= Turn.FinishedWaiting)
       let ack = object ["turn" .= object ["id" .= String "x", "status" .= String "inProgress", "items" .= ([] :: [Value])]]
-      maybe (fail "Invalid fixture acknowledgement") (atomically . Turn.rememberTurn observer a) (Turn.parseStartedTurn ack)
+      started <- expectJust (Turn.parseStartedTurn ack)
+      _ <- atomically (Turn.acknowledgeTurn firstSubmission started)
       view first >>= \v -> do
         status v @?= Just (String "completed")
         field v "finalMessage" @?= Just (String "answer A")
@@ -868,3 +873,126 @@ testCapabilities = withRequests $ \first second -> do
     atomically (methodAvailability connection) >>= (@?= Map.singleton "thread/list" Confirmed)
   withTestConnection wire (const (pure ())) $ \connection _ ->
     atomically (methodAvailability connection) >>= (@?= Map.empty)
+
+expectJust :: Maybe a -> IO a
+expectJust = maybe (fail "Missing expected observation") pure
+
+nativeTurn :: Text -> Text -> [Value] -> IO Turn.NativeTurn
+nativeTurn ident status items =
+  expectRight (fromResult (fromJSON (object ["id" .= ident, "status" .= status, "items" .= items])))
+  where
+    fromResult (Success result) = Right result
+    fromResult (Error reason) = Left reason
+
+turnIdentifiers :: Text -> Text -> IO (Turn.ThreadId, Turn.TurnKey)
+turnIdentifiers thread turn = do
+  owner <- expectRight (eitherDecode (encode thread))
+  ident <- expectRight (eitherDecode (encode turn))
+  pure (owner, Turn.TurnKey owner ident)
+
+emitObservation :: Turn.Observer -> Text -> Value -> IO ()
+emitObservation observer method params =
+  atomically (Turn.observeMessage observer (JsonRpcMessageNotification (makeNotification method (Just params))))
+
+turnItem :: Text -> Text -> Value
+turnItem ident answer = object ["id" .= ident, "type" .= String "agentMessage", "phase" .= String "final_answer", "text" .= answer]
+
+jsonField :: Value -> Key.Key -> Maybe Value
+jsonField (Object fields) name = KM.lookup name fields
+jsonField _ _ = Nothing
+
+testTurnRetention :: IO ()
+testTurnRetention = do
+  observer <- atomically Turn.newObserver
+  (thread, key) <- turnIdentifiers "persistently-active" "target"
+  (waitThread, nextKey) <- turnIdentifiers "persistently-active" "next"
+  let readView wanted = atomically (Turn.readTurn observer wanted) >>= expectJust
+      render wanted view = Turn.renderTurn wanted Turn.Snapshot Turn.Observing (Just view) Nothing
+      turnEvent method ident status items =
+        emitObservation observer method (object ["threadId" .= thread, "turn" .=
+          object ["id" .= String ident, "status" .= String status, "items" .= (items :: [Value])]])
+      markApproval = emitObservation observer "thread/status/changed" (object ["threadId" .= thread,
+        "status" .= object ["type" .= String "active", "activeFlags" .= [String "waitingOnApproval"]]])
+      completeItem ident message =
+        emitObservation observer "item/completed" (object ["threadId" .= thread, "turnId" .= String ident,
+          "item" .= turnItem "live-item" message])
+      fillCache offset =
+        forM_ [offset .. offset + (129 :: Int)] $ \n -> do
+          (other, _) <- turnIdentifiers "completed-thread" "unused"
+          native <- nativeTurn (T.pack (show n)) "completed" [turnItem "item" "a result"]
+          expectJust =<< Turn.watchSubmission observer other (\submission ->
+            void (atomically (Turn.acknowledgeTurn submission native)))
+  expectJust =<< Turn.watchSubmission observer thread (\submission -> do
+    markApproval
+    ack <- nativeTurn "target" "inProgress" []
+    view <- atomically (Turn.acknowledgeTurn submission ack)
+    Turn.observationReady view @?= Just Turn.NeedsAttention)
+  fillCache 1
+  readView key >>= \view -> Turn.observationReady view @?= Just Turn.NeedsAttention
+  expectJust =<< Turn.watchTurn observer key (do
+    turnEvent "turn/completed" "target" "completed" []
+    ended <- readView key
+    Turn.observationReady ended @?= Nothing
+    jsonField (render key ended) "answerAvailability" @?= Just (String "notYetObserved")
+    fillCache 201
+    completeItem "target" "the live answer"
+    oldHistory <- nativeTurn "target" "completed" [turnItem "old-item" "an older answer"]
+    atomically (Turn.mergeSnapshot observer key oldHistory)
+    lagging <- nativeTurn "target" "inProgress" []
+    atomically (Turn.mergeSnapshot observer key lagging)
+    final <- readView key
+    Turn.observationReady final @?= Just Turn.FinishedWaiting
+    jsonField (render key final) "finalMessage" @?= Just (String "the live answer")
+    jsonField (render key final) "pendingRequests" @?= Just (toJSON ([] :: [Value])))
+  expectJust =<< Turn.watchSubmission observer waitThread (\submission -> do
+    next <- nativeTurn "next" "inProgress" []
+    current <- atomically (Turn.acknowledgeTurn submission next)
+    Turn.observationReady current @?= Nothing
+    markApproval
+    turnEvent "turn/completed" "target" "completed" []
+    readView nextKey >>= \view -> Turn.observationReady view @?= Just Turn.NeedsAttention)
+  (_, oldest) <- turnIdentifiers "completed-thread" "1"
+  atomically (Turn.readTurn observer oldest) >>= \recent ->
+    assertBool "Finished-cache pressure must evict only old finished records" (maybe True (const False) recent)
+
+testAcknowledgedDisconnect :: IO ()
+testAcknowledgedDisconnect = do
+  WireFixture wire rx _ <- newWireFixture
+  registry <- expectRight (buildRegistry (bundle [request "thread/list" False Nothing]))
+  (thread, key) <- turnIdentifiers "acknowledged-thread" "acknowledged-turn"
+  withTestConnection wire (const (pure ())) $ \connection worker -> do
+    let observer = turnObserver connection
+    ack <- nativeTurn "acknowledged-turn" "inProgress" []
+    view <- expectJust =<< Turn.watchSubmission observer thread (\submission ->
+      atomically (Turn.acknowledgeTurn submission ack))
+    atomically (writeTQueue rx (Left "disconnect directly after acknowledgement"))
+    _ <- waitCatch worker
+    forM_ [0, 5 :: Int] $ \millis -> do
+      let args = KM.fromList ["threadId" .= thread, "turnId" .= String "acknowledged-turn", "timeoutMs" .= millis]
+      (budget, _) <- expectRight (TurnControl.parseWait args)
+      result <- TurnControl.waitForTurn 2 (pure Nothing) (Just (connection, registry)) (Just view) key budget
+      jsonField result "threadId" @?= Just (String "acknowledged-thread")
+      jsonField result "turnId" @?= Just (String "acknowledged-turn")
+      jsonField result "status" @?= Just (String "inProgress")
+      jsonField result "observation" @?= Just (String "lost")
+      jsonField result "waitOutcome" @?= Just (String "observationLost")
+
+testHistoryHorizon :: IO ()
+testHistoryHorizon = do
+  WireFixture wire rx tx <- newWireFixture
+  registry <- expectRight (buildRegistry (bundle [request "thread/turns/list" True (Just objectType)]))
+  let args = KM.fromList ["threadId" .= String "stored", "turnId" .= String "very-old", "timeoutMs" .= (3000 :: Int)]
+  (budget, key) <- expectRight (TurnControl.parseWait args)
+  withTestConnection wire (const (pure ())) $ \connection _ -> do
+    let active = Just (connection, registry)
+    withAsync (TurnControl.waitForTurn 2 (pure active) active Nothing key budget) $ \result -> do
+      forM_ ["page-2", "page-3", "page-4" :: Text] $ \next -> do
+        wireRequest <- nextRequest tx
+        requestMethod wireRequest @?= "thread/turns/list"
+        respond rx (requestId wireRequest) (object ["data" .= ([] :: [Value]), "nextCursor" .= next])
+      value <- wait result
+      jsonField value "waitOutcome" @?= Just (String "observationLost")
+      case jsonField value "diagnostic" of
+        Just (String reason) -> hasText "48 turns" reason
+        _ -> fail "Expected a history budget diagnostic"
+      atomically (isEmptyTQueue tx) >>= assertBool "The wait requested an extra history page"

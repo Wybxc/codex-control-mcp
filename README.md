@@ -125,7 +125,11 @@ For a short task, the client can call `codex_turn_start` with a wait budget:
 
 When supported by the tool's input schema, omitting `threadId` creates a new conversation automatically. Otherwise, supply an existing thread ID. Save the returned `threadId` and `turnId` and use `codex_turn_wait` to continue waiting. Each observation window is capped at 15 seconds; a timeout does not stop the task.
 
-For approvals or interactive input, open the conversation in an official Codex client. To work in a particular project directory, open that project in Codex and let the MCP client find its conversation.
+A wait reports execution `status` and `terminal` separately from live `observation` and `answerAvailability`. Read `finalMessage` when the answer is `observed`. A completed turn can still have an answer marked `notYetObserved`. Use `codex_turn_wait` again to keep waiting. `noAnswer` requires a full stored terminal turn without a matching answer. A failed or interrupted turn can have no available final answer.
+
+When a connection closes, a wait keeps any execution status already acknowledged during that call. It can search up to 48 recent stored turns on a new connection. Use `codex_thread_turns_list` to page older history. Ephemeral results depend on the live observation and its bounded cache. The bridge reports when observation has been lost or its active capacity is full.
+
+For approvals or interactive input, open the conversation in an official Codex client. The bridge can report visible requests and thread flags as hints. To work in a particular project directory, open that project in Codex and let the MCP client find its conversation.
 
 ## Remote MCP access
 
