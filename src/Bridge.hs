@@ -154,7 +154,7 @@ withValidatedConnection settings observer cache use = do
           withReconciliation connection (registryOf catalog) publish (Events.reconciliationDrop destination) $ \schedule -> do
             atomically $ setIngress connection $ \message -> for_ (Events.project eventCatalog message) $ \signal -> do
               now <- getCurrentTime
-              atomically (publish now signal >> schedule signal)
+              atomically (publish now now signal >> schedule signal)
             run `finally` atomically (setIngress connection (const (pure ())))
       _ -> run
 

@@ -17,7 +17,8 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (mapMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
-import Data.Time.Clock (UTCTime)
+import Data.Time.Clock (UTCTime, addUTCTime)
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified Data.Text as T
 import qualified Data.Vector as V
 import GHC.Generics (Generic)
@@ -79,7 +80,8 @@ capabilities (EventCatalog _ rules) = Map.fromList $
               NeedsAttention `elem` events, kind <- permitted]
     attention = filter (`elem` kindsDeclared) attentionKinds
 
-type Ingress = UTCTime -> Signal -> STM ()
+-- Observation time controls queue age, occurrence time controls subscription eligibility.
+type Ingress = UTCTime -> UTCTime -> Signal -> STM ()
 data Capture = Capture
   { beginCapture :: EventCatalog -> STM (Ingress, STM ())
   , reconciliationDrop :: STM ()
@@ -234,8 +236,18 @@ turnSignal statuses o = do
 parseTurn :: Text -> [Text] -> Object -> Parser Signal
 parseTurn thread statuses turn = Turn thread <$> ident turn "id" <*> (turn .: "status" >>= oneOf statuses)
 
-historyTurn :: Text -> Value -> Maybe Signal
-historyTurn thread = parseMaybe (withObject "turn" (parseTurn thread ("inProgress" : terminal)))
+historyTurn :: UTCTime -> UTCTime -> Text -> Value -> Maybe (UTCTime, Signal)
+historyTurn since observedAt thread = parseMaybe $ withObject "turn" $ \fields -> do
+  signal <- parseTurn thread ("inProgress" : terminal) fields
+  occurred <- case signal of
+    Turn _ _ "inProgress" -> pure observedAt
+    _ -> do
+      seconds <- fields .: "completedAt" :: Parser Integer
+      let time = posixSecondsToUTCTime (fromIntegral seconds)
+      -- Old terminal rows can appear on a new activity signal for the same thread.
+      guard (seconds > 0 && time >= max since (addUTCTime (-45) observedAt) && time <= observedAt)
+      pure time
+  pure (occurred, signal)
 
 itemSignal :: EventType -> Object -> Parser Signal
 itemSignal event o = do

@@ -1,6 +1,7 @@
 module EventsTests (tests) where
 
 import qualified CodexEvents as Codex
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync, wait)
 import Control.Concurrent.STM
 import Control.Monad (forM_, replicateM)
@@ -13,7 +14,8 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Time.Clock (getCurrentTime)
+import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
+import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import qualified Rpc
 import JsonRpc
 import qualified MCP.Events as Events
@@ -34,7 +36,10 @@ tests = testGroup "events"
   , testCase "attention reenters after an edge clears or a new request arrives" attention
   , testCase "signed verification, idempotence, filtering, retry and restart" lifecycle
   , testCase "queued losses preserve attention edges and connection generations" generationEdges
-  , testCase "a slow callback leaves other subscriptions and events available" callbackIsolation
+  , testCase "a slow callback receives the latest pending event after other subscriptions advance" callbackIsolation
+  , testCase "replacing the connection clears a busy subscription's pending event" deferredRetirement
+  , testCase "reconciled completions deliver occurrence time without waking later subscriptions" historyTiming
+  , testCase "observation dedup reclaims expired and oldest timestamps" dedupPressure
   , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
   , testCase "Standard Webhooks signature and callback address policy" webhook
   ]
@@ -135,7 +140,7 @@ lifecycle = withCatalog $ \dir catalog -> do
         pure (push, runtime)
       pop = timeout 4000000 (atomically (readTQueue requests)) >>= maybe (fail "Expected a delivery") pure
       terminal thread turn status = Codex.Turn thread turn status
-      publish sink messages = getCurrentTime >>= \now -> atomically (mapM_ (sink now) messages)
+      publish sink messages = getCurrentTime >>= \now -> atomically (mapM_ (sink now now) messages)
   subscribed <- Events.withEvents dir (MCP.owner ctx) (receiver 503) $ \active -> do
     (sink, runtime) <- activate active
     r1 <- output "events/subscribe" addArgs runtime
@@ -194,7 +199,7 @@ respondsWhileBlocked sink catalog = do
     atomically $ Rpc.setIngress connection $ \message ->
       forM_ (Codex.project catalog message) $ \signal -> do
         now <- getCurrentTime
-        atomically (sink now signal)
+        atomically (sink now now signal)
     -- Native notifications arrive while a webhook holds its network worker.
     let finished = object ["threadId" .= String "unmatched", "turn" .= object
           ["id" .= String "turn-1", "status" .= String "completed"]]
@@ -234,7 +239,7 @@ fakePost receive target _ _ _ bytes = case decodeStrict' bytes :: Maybe Object o
 sendSignals :: Codex.Ingress -> [Codex.Signal] -> IO ()
 sendSignals push signals = do
   now <- getCurrentTime
-  atomically (mapM_ (push now) signals)
+  atomically (mapM_ (push now now) signals)
 
 takeTest :: TQueue a -> IO a
 takeTest q = timeout 2000000 (atomically (readTQueue q)) >>= maybe (fail "Expected webhook delivery") pure
@@ -269,28 +274,97 @@ generationEdges = withCatalog $ \dir catalog -> do
     timeout 150000 (atomically (readTQueue notices)) >>= (@?= Nothing)
 
 callbackIsolation :: IO ()
-callbackIsolation = withCatalog $ \dir catalog -> do
+callbackIsolation = withSlowCallback $ \active _ push _ slow fast unblock -> do
+  let done turn = Codex.Turn "thread-1" turn "completed"
+  sendSignals push [done "middle"]
+  takeTest fast >>= assertTurn "middle"
+  sendSignals push [done "latest"]
+  takeTest fast >>= assertTurn "latest"
+  timeout 100000 (atomically (readTQueue slow)) >>= (@?= Nothing)
+  atomically (putTMVar unblock ())
+  takeTest slow >>= assertTurn "latest"
+  timeout 100000 (atomically (readTQueue slow)) >>= (@?= Nothing)
+  info <- Events.diagnostics active
+  assertBool "replacement counted" ("Busy subscription pending replacements: 1" `T.isInfixOf` info)
+
+deferredRetirement :: IO ()
+deferredRetirement = withSlowCallback $ \active catalog push finish slow fast unblock -> do
+  let done turn = Codex.Turn "thread-1" turn "completed"
+  sendSignals push [done "retired"]
+  takeTest fast >>= assertTurn "retired"
+  replacement <- atomically $ do
+    finish
+    fst <$> Codex.beginCapture (Events.capture active) catalog
+  sendSignals replacement [done "new-connection"]
+  takeTest fast >>= assertTurn "new-connection"
+  atomically (putTMVar unblock ())
+  takeTest slow >>= assertTurn "new-connection"
+  timeout 100000 (atomically (readTQueue slow)) >>= (@?= Nothing)
+
+withSlowCallback :: (Events.Events -> Codex.EventCatalog -> Codex.Ingress -> STM ()
+                      -> TQueue Object -> TQueue Object -> TMVar () -> IO ()) -> IO ()
+withSlowCallback run = withCatalog $ \dir catalog -> do
   slow <- newTQueueIO
   fast <- newTQueueIO
-  release <- newEmptyTMVarIO
+  unblock <- newEmptyTMVarIO
   let post = fakePost $ \url body -> if "slow" `T.isSuffixOf` url
-        then atomically (writeTQueue slow body) >> atomically (readTMVar release)
+        then atomically (writeTQueue slow body) >> atomically (readTMVar unblock)
         else atomically (writeTQueue fast body)
+  Events.withEvents dir testOwner post $ \active -> do
+    (push, finish) <- atomically (Codex.beginCapture (Events.capture active) catalog)
+    runtime <- eventRuntime active
+    let onlyThread = KM.singleton "threadId" (String "thread-1")
+    subscribe runtime Codex.Finished onlyThread "https://callback.example.com/slow"
+    subscribe runtime Codex.Finished onlyThread "https://callback.example.com/fast"
+    sendSignals push [Codex.Turn "thread-1" "first" "completed"]
+    takeTest slow >>= assertTurn "first"
+    takeTest fast >>= assertTurn "first"
+    respondsWhileBlocked push catalog
+    run active catalog push finish slow fast unblock
+
+assertTurn :: Text -> Object -> IO ()
+assertTurn turn body = KM.lookup "data" body @?= Just (object
+  ["threadId" .= String "thread-1", "turnId" .= String turn, "status" .= String "completed"])
+
+historyTiming :: IO ()
+historyTiming = withCatalog $ \dir catalog -> do
+  received <- newTQueueIO
+  now <- getCurrentTime
+  let since = addUTCTime (-30) now
+      post = fakePost (\_ body -> atomically (writeTQueue received body))
+      history turn time = object (["id" .= (turn :: Text), "status" .= String "completed"]
+        ++ ["completedAt" .= (seconds :: Integer) | Just seconds <- [time]])
+      timestamp = floor . utcTimeToPOSIXSeconds
   Events.withEvents dir testOwner post $ \active -> do
     (push, _) <- atomically (Codex.beginCapture (Events.capture active) catalog)
     runtime <- eventRuntime active
-    subscribe runtime Codex.Finished KM.empty "https://callback.example.com/slow"
-    subscribe runtime Codex.Finished KM.empty "https://callback.example.com/fast"
-    sendSignals push [Codex.Turn "thread-1" "first" "completed"]
-    _ <- takeTest slow
-    _ <- takeTest fast
-    sendSignals push [Codex.Turn "thread-1" "later" "completed"]
-    latest <- takeTest fast
-    KM.lookup "data" latest @?= Just (object ["threadId" .= String "thread-1",
-      "turnId" .= String "later", "status" .= String "completed"])
-    respondsWhileBlocked push catalog
-    timeout 150000 (atomically (readTQueue slow)) >>= (@?= Nothing)
-    atomically (putTMVar release ())
+    subscribe runtime Codex.Finished KM.empty "https://callback.example.com/history"
+    threadDelay 1100000
+    observedAt <- getCurrentTime
+    let fromHistory = Codex.historyTurn since observedAt "thread-1"
+    fromHistory (history "unknown" Nothing) @?= Nothing
+    fromHistory (history "old" (Just (timestamp (addUTCTime (-60) now)))) @?= Nothing
+    fromHistory (history "future" (Just (timestamp (addUTCTime 60 observedAt)))) @?= Nothing
+    preSubscription <- maybe (fail "expected a recent older completion") pure
+      (fromHistory (history "before-subscribe" (Just (timestamp now))))
+    later <- maybe (fail "expected a fresh completion") pure
+      (fromHistory (history "after-subscribe" (Just (timestamp observedAt))))
+    atomically (mapM_ (uncurry (push observedAt)) [preSubscription, later])
+    body <- takeTest received
+    assertTurn "after-subscribe" body
+    KM.lookup "timestamp" body @?= Just (toJSON (fst later))
+    timeout 100000 (atomically (readTQueue received)) >>= (@?= Nothing)
+
+dedupPressure :: IO ()
+dedupPressure = do
+  now <- getCurrentTime
+  let stamp seconds = (addUTCTime seconds now, ())
+      entries :: Map.Map Text (UTCTime, ())
+      entries = Map.fromList [("a-new", stamp (-1)), ("b-new", stamp (-2)), ("z-expired", stamp (-3601))]
+      afterExpiry = Events.rememberSeen 3 now "received" () entries
+      afterOldest = Events.rememberSeen 3 now "next" () afterExpiry
+  Map.keys afterExpiry @?= ["a-new", "b-new", "received"]
+  Map.keys afterOldest @?= ["a-new", "next", "received"]
 
 partialCatalog :: IO ()
 partialCatalog = withCatalog $ \dir catalog -> do
