@@ -4,14 +4,14 @@
 module SchemaDocument
   ( Documents, loadDocuments, lookupTarget, resolve, onlyFields, closeSchema
   , ClosedSchema, ObjectSchema, LocalSchema, Validation (..)
-  , schemaValue, objectValue, schemaDescription, acceptsIntegerIds
+  , schemaValue, objectValue, acceptsIntegerIds
   , asExplicitObject, emptyObject, wrappedObject, intersectBoundary, restrictObject
   , limitToDeclaredFields, checkObjectBoundary
   , anyValue, literal, stringValue, integerValue, booleanValue, nullable
   , arrayOf, closedObject, validateSchema, validateObject
   ) where
 
-import Control.Monad ((>=>), forM, forM_, unless, when)
+import Control.Monad ((>=>), forM, forM_, guard, unless, when)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict
 import Data.Aeson
@@ -21,11 +21,11 @@ import Data.Aeson.Types (Parser, parseEither)
 import Data.Foldable (toList)
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
-import Data.List (stripPrefix)
+import Data.List (sort, stripPrefix)
 import Data.List.NonEmpty (NonEmpty (..), nonEmpty)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes)
+import Data.Maybe (catMaybes, fromMaybe, isNothing)
 import Data.Scientific (Scientific, isInteger)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -346,25 +346,26 @@ renderRules refName annotations rules
 
 schemaValue :: ClosedSchema -> Value
 schemaValue (ClosedSchema definitions root) = case render namedRef root of
-  Object fields -> Object (addDefinitions definitions fields)
+  Object fields -> Object (addDefinitions definitions root fields)
   value -> value
 
-addDefinitions :: V.Vector (Schema Ref) -> Object -> Object
-addDefinitions definitions fields = KM.insert "$schema" (String draft) $
-  if V.null definitions then fields
-  else KM.insert "definitions" (Object $ KM.fromList $
-    V.toList (V.imap (\i schema -> (Key.fromText (label i), render namedRef schema)) definitions)) fields
+addDefinitions :: V.Vector (Schema Ref) -> Schema Ref -> Object -> Object
+addDefinitions definitions root fields = KM.insert "$schema" (String draft) $
+  if IntSet.null reachable then fields
+  else KM.insert "definitions" (Object $ KM.fromList
+    [(Key.fromText (label i), render namedRef (definitions V.! i)) | i <- IntSet.toAscList reachable]) fields
+  where
+    reachable = visit IntSet.empty (toList root)
+    visit seen [] = seen
+    visit seen (Ref i : refs)
+      | IntSet.member i seen = visit seen refs
+      | otherwise = visit (IntSet.insert i seen) (toList (definitions V.! i) ++ refs)
 
 label :: Int -> Text
 label i = "s" <> T.pack (show i)
 
 namedRef :: Ref -> Text
 namedRef (Ref i) = "#/definitions/" <> label i
-
-schemaDescription :: ClosedSchema -> Maybe Text
-schemaDescription (ClosedSchema definitions root) = do
-  Constraints annotations _ <- rootSchema definitions root
-  annotationDescription annotations
 
 -- Follow only root references. A cycle or long chain can use the wrapped
 -- representation without preventing the validator from interpreting the bundle.
@@ -400,8 +401,10 @@ closedFields props required =
   [Types (ObjectType :| []), ObjectFields (Just props) (Just required) (Just (BooleanSchema False))]
 
 intersectBoundary :: ClosedSchema -> LocalSchema -> ClosedSchema
-intersectBoundary (ClosedSchema definitions body) policy =
-  ClosedSchema definitions (Constraints noAnnotations [AllOf (body :| [fmap absurd policy])])
+intersectBoundary upstream@(ClosedSchema definitions body) policy = case asExplicitObject upstream of
+  Just (ObjectSchema _ notes rules)
+    | Just rules' <- compactObject definitions rules policy -> ClosedSchema definitions (Constraints notes rules')
+  _ -> ClosedSchema definitions (intersect body (fmap absurd policy))
 
 asExplicitObject :: ClosedSchema -> Maybe ObjectSchema
 asExplicitObject (ClosedSchema definitions root) = do
@@ -410,11 +413,83 @@ asExplicitObject (ClosedSchema definitions root) = do
     then Just (ObjectSchema definitions notes rules)
     else Nothing
 
--- Each rule is a conjunct. Keep every upstream rule and add the policy
--- independently, including when the upstream already uses allOf.
 restrictObject :: ObjectSchema -> LocalSchema -> ObjectSchema
 restrictObject (ObjectSchema definitions notes rules) policy =
-  ObjectSchema definitions notes (rules ++ [AllOf (fmap absurd policy :| [])])
+  ObjectSchema definitions notes $ fromMaybe (rules ++ [AllOf (fmap absurd policy :| [])])
+    (compactObject definitions rules policy)
+
+-- A closed policy rejects every key outside its property map. For each key
+-- it permits, the upstream constraint is either the declared property or
+-- its additionalProperties schema. Keep both required sets and every other
+-- upstream rule. Composed roots retain the original conjunction.
+compactObject :: V.Vector (Schema Ref) -> [Rule Ref] -> LocalSchema -> Maybe [Rule Ref]
+compactObject definitions rules policy
+  | not (any composed rules)
+  , [(declared, required, extra)] <- [(p, r, e) | ObjectFields p r e <- rules]
+  , Constraints _ [Types (ObjectType :| []), ObjectFields (Just permitted) localRequired (Just (BooleanSchema False))] <- policy =
+      let field key = compactField definitions
+            (fromMaybe (fromMaybe (BooleanSchema True) extra) (declared >>= KM.lookup key))
+          requiredKeys = Set.toAscList (Set.fromList (fromMaybe [] required ++ fromMaybe [] localRequired))
+          merged = ObjectFields (Just (KM.mapWithKey field permitted)) (nonemptyListOrNothing requiredKeys)
+            (Just (BooleanSchema False))
+          replace (ObjectFields _ _ _) = merged
+          replace rule = rule
+      in Just (map replace rules)
+  | otherwise = Nothing
+  where
+    nonemptyListOrNothing [] = Nothing
+    nonemptyListOrNothing keys = Just keys
+
+compactField :: V.Vector (Schema Ref) -> Schema Ref -> LocalSchema -> Schema Ref
+compactField definitions upstream policy = fromMaybe (intersect upstream (fmap absurd policy)) $ do
+  Constraints notes [Types (ArrayType :| []), Items items] <- rootSchema definitions upstream
+  Constraints _ [Types (ArrayType :| []), Items limit] <- Just policy
+  item <- compactTaggedItem definitions items limit
+  pure (Constraints notes [Types (ArrayType :| []), Items item])
+
+-- A closed item policy that requires a literal `type` is disjoint from
+-- variants whose declared type field forbids that literal. When only one
+-- candidate remains, either union has the same meaning as that candidate
+-- intersected with the policy. Keep other unions and unproven cases intact.
+compactTaggedItem :: V.Vector (Schema Ref) -> Schema Ref -> LocalSchema -> Maybe (Schema Ref)
+compactTaggedItem definitions upstream policy = do
+  Constraints notes [union] <- rootSchema definitions upstream
+  choices <- case union of
+    OneOf options -> Just options
+    AnyOf options -> Just options
+    _ -> Nothing
+  Constraints _ [Types (ObjectType :| []), ObjectFields (Just props) (Just required) (Just (BooleanSchema False))] <- Just policy
+  Constraints _ [Constant tag] <- KM.lookup "type" props
+  guard ("type" `elem` required)
+  [candidate] <- pure (filter (not . rejectsTag tag) (toList choices))
+  let item = case rootSchema definitions candidate of
+        Just (Constraints itemNotes rules)
+          | Types (ObjectType :| []) `elem` rules
+          , Just compact <- compactObject definitions rules policy -> Constraints itemNotes compact
+        _ -> intersect candidate (fmap absurd policy)
+  pure $ if notes == noAnnotations then item else Constraints notes [AllOf (item :| [])]
+  where
+    rejectsTag tag branch = fromMaybe False $ do
+      Constraints _ rules <- rootSchema definitions branch
+      [props] <- pure [props | ObjectFields (Just props) _ _ <- rules]
+      Constraints _ checks <- KM.lookup "type" props >>= rootSchema definitions
+      pure (any (excludes tag) checks)
+    excludes tag (Constant value) = value /= tag
+    excludes tag (Enumeration values) = tag `notElem` values
+    excludes _ _ = False
+
+intersect :: Eq ref => Schema ref -> Schema ref -> Schema ref
+intersect upstream policy
+  | policy == BooleanSchema True || upstream == policy = upstream
+  | upstream == BooleanSchema True = policy
+  | otherwise = Constraints noAnnotations [AllOf (upstream :| [policy])]
+
+composed :: Rule ref -> Bool
+composed (AllOf _) = True
+composed (AnyOf _) = True
+composed (OneOf _) = True
+composed (Not _) = True
+composed _ = False
 
 -- Codex can omit experimental fields from a generated record without closing
 -- additionalProperties. For a plain record, use its declarations as the
@@ -427,12 +502,6 @@ limitToDeclaredFields (ClosedSchema definitions root) boundary
   , Constraints notes [objectType, ObjectFields (Just fields) required extra] <- boundary =
       Constraints notes [objectType, ObjectFields (Just (KM.filterWithKey (\key _ -> KM.member key declared) fields)) required extra]
   | otherwise = boundary
-  where
-    composed (AllOf _) = True
-    composed (AnyOf _) = True
-    composed (OneOf _) = True
-    composed (Not _) = True
-    composed _ = False
 
 -- Identify only unconditional contradictions. A successful check says
 -- nothing about satisfiability; all constraints still apply at admission.
@@ -483,7 +552,7 @@ wrappedObject required (ClosedSchema definitions body) =
 
 objectValue :: ObjectSchema -> Object
 objectValue (ObjectSchema definitions notes rules) =
-  addDefinitions definitions (KM.insert "type" (String "object") (renderRules namedRef notes rules))
+  addDefinitions definitions (Constraints notes rules) (KM.insert "type" (String "object") (renderRules namedRef notes rules))
 
 acceptsIntegerIds :: ClosedSchema -> Bool
 acceptsIntegerIds (ClosedSchema definitions root) =
@@ -512,48 +581,62 @@ validateObject (ObjectSchema definitions notes rules) fields =
 
 validateSchema :: ClosedSchema -> Value -> Validation Value
 validateSchema (ClosedSchema definitions root) value =
-  case evalStateT (matches (512 :: Int) root value) (50000 :: Int) of
+  case evalStateT (matches (512 :: Int) [] root value) (50000 :: Int) of
     Left () -> ResourceExhausted
-    Right False -> Invalid "Arguments do not match the current tool schema."
-    Right True -> Valid value
+    Right (Just (path, problem)) -> Invalid (renderPath path <> " " <> problem)
+    Right Nothing -> Valid value
   where
-    matches depth rule input = do
+    matches depth path rule input = do
       n <- get
       when (n <= 0 || depth <= 0) (lift (Left ()))
       put $! n - 1
       let sub = matches (depth - 1)
       case rule of
-        BooleanSchema b -> pure b
-        Reference (Ref i) -> sub (definitions V.! i) input
-        Constraints _ constraints -> allM (evaluate sub input) constraints
+        BooleanSchema b -> pure (failure path "is not allowed by the schema." b)
+        Reference (Ref i) -> sub path (definitions V.! i) input
+        Constraints _ constraints -> firstFailure (evaluate sub path input) constraints
 
-    evaluate sub input constraint = case constraint of
-      Types ts -> pure (any (hasType input) ts)
-      Constant expected -> pure (expected == input)
-      Enumeration values -> pure (input `elem` values)
-      AllOf rules -> allM (`sub` input) rules
-      AnyOf rules -> anyM (`sub` input) rules
-      OneOf rules -> exactlyOne (`sub` input) (toList rules)
-      Not rule -> not <$> sub rule input
+    evaluate sub path input constraint = let test rule = sub path rule input in case constraint of
+      Types ts -> pure $ failure path ("must have type " <> T.intercalate " or " (map primitiveName (toList ts)) <> ".")
+        (any (hasType input) ts)
+      Constant expected -> pure (failure path "must match the fixed value in the schema." (expected == input))
+      Enumeration values -> pure (failure path "must be one of the values in the schema." (input `elem` values))
+      AllOf rules -> firstFailure test rules
+      AnyOf rules -> failure path "must match one of the schema alternatives." <$> anyM (fmap isNothing . test) rules
+      OneOf rules -> failure path "must match exactly one schema alternative." <$> exactlyOne (fmap isNothing . test) (toList rules)
+      Not rule -> failure path "matches a disallowed schema." . not . isNothing <$> test rule
       ObjectFields props required extra -> case input of
-        Object fields
-          | maybe True (all (`KM.member` fields)) required ->
-              allM (checkProperty sub props extra) (KM.toList fields)
-          | otherwise -> pure False
-        _ -> pure True
+        Object fields -> case filter (not . (`KM.member` fields)) (fromMaybe [] required) of
+          key : _ -> pure (Just (Just key : path, "is required."))
+          [] -> firstFailure (checkProperty sub path props extra) (KM.toList fields)
+        _ -> pure Nothing
       Items rule -> case input of
-        Array elements -> allM (sub rule) elements
-        _ -> pure True
-      Numeric ordering exclusive bound -> pure $ case input of
+        Array elements -> firstFailure (sub (Nothing : path) rule) elements
+        _ -> pure Nothing
+      Numeric ordering exclusive bound -> pure $ failure path "is outside the permitted numeric range." $ case input of
         Number n -> compare n bound /= ordering && (not exclusive || n /= bound)
         _ -> True
-      Size sized ordering bound -> pure (maybe True ((/= ordering) . (`compare` bound)) (sizeOf sized input))
+      Size sized ordering bound -> pure $ failure path "is outside the permitted size range."
+        (maybe True ((/= ordering) . (`compare` bound)) (sizeOf sized input))
 
-    checkProperty sub props extra (key, field) =
+    checkProperty sub path props extra (key, field) =
       case (props >>= KM.lookup key, extra) of
-        (Just rule, _) -> sub rule field
-        (_, Just rule) -> sub rule field
-        _ -> pure True
+        (Just rule, _) -> sub (Just key : path) rule field
+        (_, Just rule) -> do
+          -- Keep the same validation work for this field, but never put the
+          -- caller's undeclared key in a diagnostic.
+          result <- sub path rule field
+          pure $ case rule of
+            BooleanSchema False -> Just (path, "contains an unexpected field." <> allowedFields props)
+            _ -> result
+        _ -> pure Nothing
+
+    allowedFields (Just props)
+      | not (KM.null props) && KM.size props <= 8 =
+          " Allowed fields are " <> T.intercalate ", " (map Key.toText (sort (KM.keys props))) <> "."
+    allowedFields _ = " Use only fields in the published schema."
+    failure path problem ok = if ok then Nothing else Just (path, problem)
+    renderPath path = "$" <> foldMap (maybe "[]" (("." <>) . Key.toText)) (reverse path)
 
     hasType (Object _) ObjectType = True
     hasType (Array _) ArrayType = True
@@ -571,6 +654,9 @@ validateSchema (ClosedSchema definitions root) value =
 
 allM :: (Foldable t, Monad m) => (a -> m Bool) -> t a -> m Bool
 allM f = foldr (\a rest -> f a >>= \ok -> if ok then rest else pure False) (pure True)
+
+firstFailure :: (Foldable t, Monad m) => (a -> m (Maybe b)) -> t a -> m (Maybe b)
+firstFailure f = foldr (\a rest -> f a >>= maybe rest (pure . Just)) (pure Nothing)
 
 anyM :: (Foldable t, Monad m) => (a -> m Bool) -> t a -> m Bool
 anyM f = fmap not . allM (fmap not . f)

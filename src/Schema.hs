@@ -2,20 +2,18 @@ module Schema
   ( ExecutableTool, toolName, toolDescription, toolCodec
   , Registry, registryTools, lookupTool, sameToolInterface
   , Compilation, compileCatalog, executableRegistry, catalogReport, catalogDiagnostics
+  , Selection (..), controlSelection
   , ParamCodec, inputSchema, decodeArguments
   , AdmittedRequest, CallError (..), admit, requestParts
   ) where
 
-import Control.Applicative ((<|>))
 import Control.Monad (forM, forM_, unless, when)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser, parseEither)
-import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
 import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -54,8 +52,14 @@ inputSchema :: ParamCodec -> Object
 inputSchema = objectValue . codecSchema
 
 decodeArguments :: ParamCodec -> Object -> Validation (Maybe Value)
-decodeArguments codec arguments = extract <$> validateObject (codecSchema codec) arguments
+decodeArguments codec arguments = case validateObject (codecSchema codec) arguments of
+  Invalid reason | wrapped codec && KM.keys arguments /= ["params"] ->
+    Invalid (reason <> " Provide native arguments under params.")
+  result -> extract <$> result
   where
+    wrapped (RequiredParams _) = True
+    wrapped (OptionalParams _) = True
+    wrapped _ = False
     extract fields = case codec of
       NoParams -> Nothing
       DirectObject _ -> Just (Object fields)
@@ -64,7 +68,8 @@ decodeArguments codec arguments = extract <$> validateObject (codecSchema codec)
 
 data AdmittedRequest = AdmittedRequest !MethodName !(Maybe Value)
 
-data CallError = UnknownTool Text | InvalidArguments Text | ValidationExhausted deriving (Eq, Show)
+data CallError = UnknownTool Text | IncompatibleControl Text | InvalidArguments Text | ValidationExhausted
+  deriving (Eq, Show)
 
 admit :: ExecutableTool -> Object -> Either CallError AdmittedRequest
 admit (ExecutableTool _ method _ codec) arguments = case decodeArguments codec arguments of
@@ -90,6 +95,11 @@ data Compilation = Compilation !Registry [CatalogEntry]
 executableRegistry :: Compilation -> Registry
 executableRegistry (Compilation registry _) = registry
 
+controlSelection :: MethodName -> Compilation -> Selection
+controlSelection name (Compilation _ entries) = case [outcome | CatalogEntry method _ _ outcome <- entries, name == method] of
+  outcome : _ -> outcome
+  [] -> Missing
+
 -- Compare the interface actually published by MCP. Diagnostic-only changes
 -- do not invalidate a client's tool list.
 sameToolInterface :: Registry -> Registry -> Bool
@@ -103,18 +113,19 @@ compileCatalog docs = do
   let candidates = [(method, Map.lookup (rpcMethod method) controlMethods) | method <- methods]
       names = Map.fromListWith (+) [(discoveredName method, 1 :: Int) | (method, Just _) <- candidates]
       select (_, Nothing) = Excluded
-      select (candidate, Just boundary)
+      select (candidate, Just control)
         | T.length name > 128 = Unsupported "Invalid MCP tool name"
         | Map.lookup name names /= Just 1 = Unsupported ("Tool name collides with another control method: " <> T.unpack name)
-        | otherwise = either Unsupported Executable (compileTool docs boundary candidate)
+        | otherwise = either Unsupported Executable (compileTool docs control candidate)
         where
           name = discoveredName candidate
       discovered =
-        [CatalogEntry (rpcMethod method) (discoveredName method) (describe method Nothing) (select candidate)
-        | candidate@(method, _) <- candidates]
+        [CatalogEntry (rpcMethod method) (discoveredName method)
+          (maybe (describe method) (controlDescription (rpcMethod method)) control) (select candidate)
+        | candidate@(method, control) <- candidates]
       missing = Map.keysSet controlMethods `Set.difference` Set.fromList (map rpcMethod methods)
-      entries = discovered ++ [CatalogEntry method (toolNameFor method) (fallbackDescription method) Missing
-                              | method <- Set.toList missing]
+      entries = discovered ++ [CatalogEntry method (toolNameFor method) (controlDescription method control) Missing
+                              | (method, control) <- Map.toList (Map.restrictKeys controlMethods missing)]
       tools = Map.fromList [(toolName tool, tool) | CatalogEntry _ _ _ (Executable tool) <- entries]
   tools `seq` pure (Compilation (Registry tools) entries)
 
@@ -161,12 +172,6 @@ discoverMethods docs = do
         checkMethod = parseEither (withObject "RPC method" checkMethodShape) methodValue
     pure (DiscoveredMethod method name location envelope checkMethod)
 
-toolNameFor :: MethodName -> Text
-toolNameFor method = "codex_" <> T.map sanitize (methodText method)
-  where
-    sanitize c | isAsciiLower c || isAsciiUpper c || isDigit c = toLower c
-               | otherwise = '_'
-
 requestVariants :: Object -> Parser [Value]
 requestVariants o = do
   onlyFields ["$schema", "definitions", "title", "description", "$comment", "oneOf", "anyOf"] o
@@ -177,21 +182,21 @@ requestVariants o = do
   when (null variants) (fail "Expected at least one RPC variant")
   pure variants
 
-compileTool :: Documents -> ControlBoundary -> DiscoveredMethod -> Either String ExecutableTool
-compileTool docs boundary method = do
+compileTool :: Documents -> Control -> DiscoveredMethod -> Either String ExecutableTool
+compileTool docs control method = do
   methodSchemaCheck method
   (identifier, params) <- parseEither requestShape (rpcEnvelope method)
   let close = closeSchema docs (rpcLocation method)
   forM_ identifier $ \schema -> do
     closed <- close schema
     unless (acceptsIntegerIds closed) (Left "Unsupported Codex request ID schema")
-  (codec, description) <- case params of
+  codec <- case params of
     Nothing -> case boundary of
-      NativeControl -> pure (NoParams, Nothing)
+      NativeControl -> pure NoParams
       RestrictedObject _ -> Left "Restricted method has no upstream parameter schema"
     Just (required, raw) -> do
       upstream <- close raw
-      codec <- case boundary of
+      case boundary of
         NativeControl
           | required -> pure (maybe (RequiredParams upstream) DirectObject (asExplicitObject upstream))
           | otherwise -> pure (OptionalParams upstream)
@@ -202,21 +207,14 @@ compileTool docs boundary method = do
           pure $ case asExplicitObject upstream of
             Just objectSchema | required -> DirectObject (restrictObject objectSchema limit)
             _ -> wrapped
-      pure (codec, schemaDescription upstream)
-  pure (ExecutableTool (discoveredName method) (rpcMethod method) (describe method description) codec)
-
-describe :: DiscoveredMethod -> Maybe Text -> Text
-describe method params =
-  fromMaybe (fallbackDescription (rpcMethod method))
-    (nonblank envelope <|> nonblank params)
+  pure (ExecutableTool (discoveredName method) (rpcMethod method) (controlDescription (rpcMethod method) control) codec)
   where
-    envelope = case KM.lookup "description" (rpcEnvelope method) of
-      Just (String description) -> Just description
-      _ -> Nothing
-    nonblank = (>>= \t -> if T.null (T.strip t) then Nothing else Just t)
+    boundary = controlBoundary control
 
-fallbackDescription :: MethodName -> Text
-fallbackDescription method = "Call the Codex App Server method " <> methodText method <> "."
+describe :: DiscoveredMethod -> Text
+describe method = case KM.lookup "description" (rpcEnvelope method) of
+  Just (String description) | not (T.null (T.strip description)) -> description
+  _ -> "Call the Codex App Server method " <> methodText (rpcMethod method) <> "."
 
 requestShape :: Object -> Parser (Maybe Value, Maybe (Bool, Value))
 requestShape o = do

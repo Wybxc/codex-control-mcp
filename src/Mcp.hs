@@ -5,11 +5,13 @@ import Data.Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString.Lazy as BL
+import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8)
 import qualified Bridge
-import Daemon (Discovery)
+import Daemon (Discovery, experimental)
+import qualified Documentation as Docs
 import qualified MCP.Server as MCP
 import McpHttp
 import Bridge (Outcome (..), FailureReason (..))
@@ -21,7 +23,7 @@ serveStdio settings duration = do
   Bridge.withBridge settings (MCP.notifyToolsListChanged notifier) $ \bridge ->
     MCP.runMcpServerStdioWithConfig
       MCP.defaultStdioConfig { MCP.stdioNotifications = Just source }
-      serverInfo (handlers duration bridge)
+      serverInfo (handlers settings duration bridge)
 
 serveHttp :: Discovery -> Duration -> Http -> IO ()
 serveHttp settings duration http = do
@@ -32,23 +34,30 @@ serveHttp settings duration http = do
         MCP.defaultHttpConfig { MCP.httpAllowedOrigins = Just origins
                               , MCP.httpNotifications = Just source
                               , MCP.httpAuthorize = auth }
-        serverInfo (handlers duration bridge)
+        serverInfo (handlers settings duration bridge)
 
 serverInfo :: MCP.McpServerInfo
-serverInfo = MCP.McpServerInfo "codex-mcp" version $
-  "Controls threads on the local Codex Managed Daemon under its configured execution controls. "
-  <> "Respond to approvals and input prompts in an official Codex client."
+serverInfo = MCP.McpServerInfo "codex-mcp" version Docs.instructions
 
-handlers :: Duration -> Bridge.Bridge -> MCP.McpServerHandlers
-handlers duration bridge = MCP.noHandlers { MCP.tools = Just (list, call) }
+handlers :: Discovery -> Duration -> Bridge.Bridge -> MCP.McpServerHandlers
+handlers settings duration bridge = MCP.noHandlers { MCP.tools = Just (list, call) }
   where
-    list _ = map definition <$> Bridge.listTools bridge
-    call _ name arguments = do
-      result <- Bridge.callTool duration bridge name $
-        KM.fromList [(Key.fromText key, value) | (key, value) <- Map.toList arguments]
+    list _ = sortOn MCP.toolDefinitionName . (Docs.helpTool :) . map definition <$> Bridge.listTools bridge
+    call _ name input
+      | name == Docs.helpName = do
+          snapshot <- Bridge.bridgeSnapshot bridge
+          pure $ case Docs.help (experimental settings) snapshot arguments of
+            Left reason -> Left (MCP.InvalidParams reason)
+            Right content -> succeeded (MCP.toolResult [MCP.ContentText content])
+      | otherwise = remote name arguments
+      where
+        arguments = KM.fromList [(Key.fromText key, value) | (key, value) <- Map.toList input]
+    remote name arguments = do
+      result <- Bridge.callTool duration bridge name arguments
       pure $ case result of
         Left Bridge.Unavailable -> succeeded (MCP.toolError "Codex is disconnected. This request was not sent.")
         Left (Bridge.AdmissionFailed (UnknownTool unknown)) -> Left (MCP.UnknownTool unknown)
+        Left (Bridge.AdmissionFailed (IncompatibleControl message)) -> succeeded (MCP.toolError message)
         Left (Bridge.AdmissionFailed (InvalidArguments message)) -> Left (MCP.InvalidParams message)
         Left (Bridge.AdmissionFailed ValidationExhausted) -> Left (MCP.InvalidParams "Schema validation exceeded its work limit.")
         Right (Responded value) -> succeeded (resultValue value)

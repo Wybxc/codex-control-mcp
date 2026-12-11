@@ -1,5 +1,6 @@
 module Main (main) where
 
+import Bridge (BridgeSnapshot (..))
 import Control.Concurrent (yield)
 import Control.Concurrent.Async (Async, asyncThreadId, cancel, mapConcurrently, wait, waitCatch, withAsync)
 import Control.Concurrent.STM hiding (check)
@@ -7,27 +8,36 @@ import Control.Monad (forM_, replicateM)
 import Data.Aeson
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
+import qualified Data.ByteString.Char8 as BS
 import qualified Data.ByteString.Lazy as BL
 import Data.Either (isLeft)
 import Data.List (isInfixOf, nub)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Documentation as Docs
 import GHC.Conc (BlockReason (BlockedOnSTM), ThreadStatus (ThreadBlocked), threadStatus)
 import MCP.Server.JsonRpc
 import Rpc
 import Schema
 import SchemaDocument
 import System.Exit (ExitCode (..))
-import System.Process (readProcessWithExitCode)
+import System.IO (hFlush)
+import System.Process (StdStream (CreatePipe), proc, readProcessWithExitCode,
+                       std_err, std_in, std_out, withCreateProcess)
 import System.Timeout (timeout)
 import Test.Tasty hiding (after)
-import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import qualified Test.Tasty.QuickCheck as QC
 
 main :: IO ()
 main = defaultMain $ testGroup "bridge"
   [ testCase "legacy CLI permission options are rejected" testLegacyOptions
+  , testGroup "MCP documentation"
+      [ testCase "starting, offline, and empty catalogs have honest help" testHelpStates
+      , testCase "exact batch help shares links and reports compatibility" testHelpBatch
+      , localTest "stdio initialize, discovery, and help work without a daemon" testMcpDocumentation
+      ]
   , testGroup "schema and codec"
       [ testCase "closed local, cross-file and mutually recursive references" testReferences
       , testCase "reject malformed constraints, unresolved references and name collisions" testFailures
@@ -41,6 +51,9 @@ main = defaultMain $ testGroup "bridge"
       , testCase "goal tools cannot claim human provenance" testGoalProvenance
       , testCase "contradictory schemas survive both parameter representations" testContradiction
       , testCase "rendering retains upstream and boundary conjuncts" testConjunction
+      , testCase "compact object keeps declarations, required fields, and extra schemas" testCompactObject
+      , testCase "tagged input compaction retains overlapping oneOf constraints" testOverlappingInput
+      , testCase "argument errors describe the repair and redact caller input" testArgumentDiagnostics
       , testCase "compatibility checks keep satisfiable alternatives" testConservativeCompatibility
       , testCase "request IDs use supported Codex representations" testRequestIds
       , QC.testProperty "serialized constraints agree with an independent oracle" propertySchema
@@ -57,7 +70,7 @@ main = defaultMain $ testGroup "bridge"
   ]
   where
     localTest name run = testCase name $
-      timeout 8000000 run >>= assertBool "RPC fixture timed out" . (== Just ())
+      timeout 8000000 run >>= assertBool "Fixture timed out" . (== Just ())
 
 expectRight :: Show a => Either a b -> IO b
 expectRight = either (fail . show) pure
@@ -96,6 +109,87 @@ buildReport = fmap catalogReport . compileCatalog
 getTool :: Registry -> Text -> IO ExecutableTool
 getTool registry name = maybe (fail ("Missing tool " <> T.unpack name)) pure (lookupTool name registry)
 
+hasText :: Text -> Text -> IO ()
+hasText expected actual = assertBool ("Missing " <> T.unpack expected <> " in " <> T.unpack actual)
+  (expected `T.isInfixOf` actual)
+
+testHelpStates :: IO ()
+testHelpStates = do
+  compilation <- expectRight (compileCatalog (bundle [request "initialize" True Nothing]))
+  forM_ [(StartingSnapshot, "Starting"), (OfflineSnapshot Nothing, "Offline")] $ \(snapshot, state) -> do
+    helpText <- expectRight (Docs.help False snapshot KM.empty)
+    mapM_ (`hasText` helpText) [state <> " · Stable", "Last verified Codex unavailable", "0 executable remote controls",
+                              "https://learn.chatgpt.com/docs/app-server.md"]
+  let report actual = expectRight (Docs.help True (OnlineSnapshot actual compilation) KM.empty)
+  known <- report "0.175.0"
+  mapM_ (`hasText` known) ["Online · Experimental", "0 executable remote controls",
+                          "https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/app-server/README.md"]
+  prerelease <- report "0.175.0-alpha.1"
+  hasText "rust-v0.175.0-alpha.1/" prerelease
+  unknown <- report "0.175.0/custom"
+  hasText "https://learn.chatgpt.com/docs/app-server.md" unknown
+  assertBool "Unexpected release link for an unrecognized version" (not ("rust-v" `T.isInfixOf` unknown))
+
+testHelpBatch :: IO ()
+testHelpBatch = do
+  let incompatible = object ["type" .= String "string", "pattern" .= String "unsupported"]
+      docs = bundle [request "thread/start" True (Just objectType), request "thread/read" True (Just incompatible)]
+      args = KM.singleton "tools" $ toJSON (["thread/start", "codex_thread_start", "thread/resume", "absent-tool",
+                                            "thread/read", "codex_help"] :: [Text])
+  compilation <- expectRight (compileCatalog docs)
+  online <- expectRight (Docs.help False (OnlineSnapshot "0.175.0" compilation) args)
+  mapM_ (`hasText` online) ["thread/start · codex_thread_start", "1 executable remote control", "Available. Create a thread",
+                           "absent from the Codex schema", "Unsupported schema keyword pattern", "Unknown tool at tools[3]",
+                           "Available locally"]
+  T.count "thread/start · codex_thread_start" online @?= 1
+  T.count "https://learn.chatgpt.com/docs/app-server#start-or-resume-a-thread" online @?= 1
+  cached <- expectRight (Docs.help True (OfflineSnapshot (Just ("0.175.0", compilation))) args)
+  mapM_ (`hasText` cached) ["Offline · Experimental", "Last verified Codex 0.175.0", "0 executable remote controls",
+                           "available in the last verified catalog", "incompatible with the Codex schema"]
+  assertBool "An invalid help argument was accepted" (isLeft (Docs.help False StartingSnapshot (KM.singleton "tools" Null)))
+
+testMcpDocumentation :: IO ()
+testMcpDocumentation = withCreateProcess fixture $ \childIn childOut _ _ -> case (childIn, childOut) of
+  (Just input, Just output) -> do
+    let send :: Text -> Maybe Value -> Maybe Int -> IO ()
+        send method params ident = do
+          BL.hPutStr input $ encode (object (["jsonrpc" .= String "2.0", "method" .= String method]
+            ++ ["params" .= value | Just value <- [params]] ++ ["id" .= i | Just i <- [ident]])) <> "\n"
+          hFlush input
+        receive ident = do
+          message <- expectRight . eitherDecodeStrict =<< BS.hGetLine output
+          case message of
+            Object fields | KM.lookup "id" fields == Just (toJSON (ident :: Int)) -> pure fields
+            _ -> receive ident
+        get key fields = case KM.lookup key fields of
+          Just value -> pure value
+          Nothing -> fail ("MCP response omitted " <> Key.toString key)
+        result key ident = do
+          response <- receive ident
+          value <- get "result" response
+          case value of
+            Object fields -> get key fields
+            _ -> fail "Expected MCP result object"
+    send "initialize" (Just (object ["protocolVersion" .= String "2025-11-25", "capabilities" .= object [],
+                                      "clientInfo" .= object ["name" .= String "test", "version" .= String "0"]])) (Just 1)
+    result "instructions" 1 >>= (@?= String Docs.instructions)
+    send "notifications/initialized" Nothing Nothing
+    send "tools/list" (Just (object [])) (Just 2)
+    result "tools" 2 >>= (@?= toJSON [Docs.helpTool])
+    send "tools/call" (Just (object ["name" .= String "codex_help", "arguments" .= object []])) (Just 3)
+    response <- result "content" 3
+    case fromJSON response of
+      Success [Object content] -> do
+        value <- get "text" content
+        case value of
+          String markdown -> hasText "0 executable remote controls" markdown
+          _ -> assertFailure "Expected Markdown help text"
+      _ -> assertFailure "Expected a single help content block"
+  _ -> assertFailure "Failed to open MCP stdio pipes"
+  where
+    fixture = (proc "codex-mcp" ["serve", "stdio", "--codex", "/dev/null/codex"])
+      {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
+
 testReferences :: IO ()
 testReferences = do
   let entry = ref "schemas/request.json"
@@ -121,7 +215,8 @@ testReferences = do
   tool <- getTool registry "codex_thread_read"
   let codec = toolCodec tool
       fields = inputSchema codec
-  toolDescription tool @?= "Read a tree."
+  hasText "read-a-stored-thread-without-resuming" (toolDescription tool)
+  KM.lookup "description" fields @?= Just description
   KM.lookup "type" fields @?= Just (String "object")
   decodeArguments codec good @?= Valid (Just (Object good))
   assertBool "Nested constraints were not retained" (invalid (decodeArguments codec (KM.insert "name" (String "x") good)))
@@ -257,6 +352,9 @@ testGeneratedSchemas =
     forM_ ["project/list", "project/read", "thread/items/read"] $ \name ->
       rowStatus report name @?= [experimentalStatus]
     tool <- getTool registry "codex_turn_start"
+    let rendered = T.pack (show (inputSchema (toolCodec tool)))
+    forM_ ["\"cwd\"", "\"approvalPolicy\"", "\"localImage\"", "\"localAudio\""] $ \field ->
+      assertBool ("Forbidden input appeared in the published schema: " <> T.unpack field) (not (field `T.isInfixOf` rendered))
     let text = object
           ["type" .= String "text", "text" .= String "Continue the task",
            "text_elements" .= [object ["byteRange" .= object ["start" .= (0 :: Int), "end" .= (8 :: Int)]]]]
@@ -383,6 +481,71 @@ testConjunction = do
          (KM.insert "permissions" (Bool True) valid, False)] $ \(arguments, validByOracle) -> do
     accepted (decodeArguments codec arguments) @?= validByOracle
     accepted (validateSchema rendered (Object arguments)) @?= validByOracle
+
+testCompactObject :: IO ()
+testCompactObject = do
+  let source = object
+        [ "type" .= String "object"
+        , "properties" .= object ["threadId" .= object ["type" .= String "string", "description" .= String "Saved thread ID."],
+                                  "cwd" .= ref "#/definitions/hidden", "model" .= stringType]
+        , "required" .= [String "threadId"]
+        , "additionalProperties" .= integerType
+        , "definitions" .= object ["hidden" .= object ["properties" .= object ["next" .= ref "#/definitions/hidden"]]]
+        ]
+      sourceWithExtras = object ["type" .= String "object", "required" .= [String "threadId"], "additionalProperties" .= stringType]
+      thread = KM.singleton "threadId" (String "fixture")
+      cases = [(thread, True), (KM.empty, False), (KM.insert "model" Null thread, False),
+               (KM.insert "cwd" (String "/fixture") thread, False), (KM.insert "model" (String "gpt") thread, True)]
+  forM_ [(True, id), (False, KM.singleton "params" . Object)] $ \(required, wrap) -> do
+    let docs = Map.insert "TurnStartParams.json" source $
+          bundle [request "turn/start" required (Just (ref "TurnStartParams.json"))]
+    registry <- expectRight (buildRegistry docs)
+    codec <- toolCodec <$> getTool registry "codex_turn_start"
+    let published = inputSchema codec
+        rendered = T.pack (show published)
+    hasText "Saved thread ID." rendered
+    mapM_ (\field -> assertBool ("Unexpected schema field " <> T.unpack field) (not (field `T.isInfixOf` rendered)))
+      ["\"cwd\"", "#/definitions/"]
+    KM.lookup "allOf" published @?= Nothing
+    validator <- expectRight (closeSchema Map.empty "root.json" (Object published))
+    forM_ cases $ \(arguments, expected) -> do
+      accepted (decodeArguments codec (wrap arguments)) @?= expected
+      accepted (validateSchema validator (Object (wrap arguments))) @?= expected
+  extraCodec <- expectRight (codecFor "turn/start" True (Just sourceWithExtras))
+  forM_ cases $ \(arguments, expected) -> accepted (decodeArguments extraCodec arguments) @?= expected
+
+testOverlappingInput :: IO ()
+testOverlappingInput = do
+  let item tag required = object ["type" .= String "object", "required" .= (required :: [Text]),
+                                 "properties" .= object ["type" .= object ["enum" .= [String tag]], "text" .= stringType]]
+      items = object ["oneOf" .= [item "text" ["type"], item "text" ["type", "text"], item "image" ["type"]]]
+      source = object ["type" .= String "object", "properties" .= object
+        ["input" .= object ["type" .= String "array", "items" .= items]]]
+      args tag fields = KM.singleton "input" (toJSON [object ("type" .= String tag : fields)])
+      cases = [(args "text" [], True), (args "text" ["text" .= String "overlap"], False), (args "image" [], False)]
+  codec <- expectRight (codecFor "turn/start" True (Just source))
+  validator <- expectRight (closeSchema Map.empty "root.json" (Object (inputSchema codec)))
+  forM_ cases $ \(arguments, expected) -> do
+    accepted (decodeArguments codec arguments) @?= expected
+    accepted (validateSchema validator (Object arguments)) @?= expected
+
+testArgumentDiagnostics :: IO ()
+testArgumentDiagnostics = do
+  let source = object ["type" .= String "object", "required" .= [String "threadId"],
+                       "properties" .= object ["threadId" .= stringType, "input" .= object ["type" .= String "array"]]]
+      thread = KM.singleton "threadId" (String "private task text")
+      expect reason validation = case validation of
+        Invalid message -> do
+          hasText reason message
+          assertBool "Caller input appeared in the error" (not ("private" `T.isInfixOf` message))
+        _ -> assertFailure "Expected a schema diagnostic"
+  codec <- expectRight (codecFor "turn/start" True (Just source))
+  expect "$.threadId is required" (decodeArguments codec KM.empty)
+  expect "$.input must have type array" (decodeArguments codec (KM.insert "input" (String "private task text") thread))
+  expect "$ contains an unexpected field" (decodeArguments codec (KM.insert "private-key" (String "private-value") thread))
+  wrapped <- expectRight (codecFor "turn/start" False (Just source))
+  expect "Provide native arguments under params" (decodeArguments wrapped thread)
+  expect "$.params.threadId is required" (decodeArguments wrapped (KM.singleton "params" (object [])))
 
 testConservativeCompatibility :: IO ()
 testConservativeCompatibility = do

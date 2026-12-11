@@ -7,6 +7,7 @@ license-file: LICENSE
 build-type: Simple
 extra-doc-files: README.md
 extra-source-files:
+  cabal.project
   test/fixtures/codex-0.175.0/README.md
   test/fixtures/codex-0.175.0/LICENSE
   test/fixtures/codex-0.175.0/stable/*.json
@@ -28,7 +29,7 @@ library
 library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Mcp, Rpc, Schema, SchemaDocument
+  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, Rpc, Schema, SchemaDocument
   other-modules: Paths_codex_mcp, McpHttp, ToolPolicy, Transport
   autogen-modules: Paths_codex_mcp
   build-depends:

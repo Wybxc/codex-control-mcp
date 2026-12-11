@@ -1,5 +1,6 @@
 module Bridge
   ( Bridge, BridgeError (..), Outcome (..), FailureReason (..), withBridge, listTools, callTool, inspect
+  , BridgeSnapshot (..), bridgeSnapshot
   , schemaReportFromDirectory, inspectSchema
   ) where
 
@@ -11,7 +12,10 @@ import Control.Monad (forM_, unless, when)
 import Control.Retry (applyAndDelay, capDelay, defaultRetryStatus, exponentialBackoff)
 import Data.Aeson
 import Data.IORef
+import Data.List (find)
+import qualified Data.Map.Strict as Map
 import Data.Text (Text)
+import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
 import MCP.Server.JsonRpc (errorCode, notificationMethod)
 import qualified Network.WebSockets as WS
@@ -20,12 +24,26 @@ import Daemon
 import Rpc
 import Schema
 import SchemaDocument (loadDocuments)
+import ToolPolicy (controlMethods, toolNameFor)
 import Transport
 
 newtype Bridge = Bridge (TVar BridgeState)
 data BridgeState = Starting | Offline (Maybe Catalog) | Online LiveConnection
-data Catalog = Catalog Binary Compilation
+data Catalog = Catalog Binary Text Compilation
 data LiveConnection = LiveConnection Connection Catalog
+
+data BridgeSnapshot
+  = StartingSnapshot
+  | OfflineSnapshot (Maybe (Text, Compilation))
+  | OnlineSnapshot Text Compilation
+
+bridgeSnapshot :: Bridge -> IO BridgeSnapshot
+bridgeSnapshot (Bridge state) = snapshot <$> readTVarIO state
+  where
+    snapshot Starting = StartingSnapshot
+    snapshot (Offline cache) = OfflineSnapshot (summary <$> cache)
+    snapshot (Online (LiveConnection _ (Catalog _ actual compilation))) = OnlineSnapshot actual compilation
+    summary (Catalog _ actual compilation) = (actual, compilation)
 
 data BridgeError = Unavailable | AdmissionFailed CallError
   deriving (Show, Eq)
@@ -87,11 +105,11 @@ registryOf :: Catalog -> Registry
 registryOf = executableRegistry . compilationOf
 
 compilationOf :: Catalog -> Compilation
-compilationOf (Catalog _ compilation) = compilation
+compilationOf (Catalog _ _ compilation) = compilation
 
 interfaceChanged :: Maybe Catalog -> Catalog -> Bool
 interfaceChanged Nothing catalog = not (null (registryTools (registryOf catalog)))
-interfaceChanged (Just old@(Catalog oldBinary _)) new@(Catalog newBinary _) =
+interfaceChanged (Just old@(Catalog oldBinary _ _)) new@(Catalog newBinary _ _) =
   oldBinary /= newBinary && not (sameToolInterface (registryOf old) (registryOf new))
 
 logLine :: Text -> IO ()
@@ -103,8 +121,8 @@ withValidatedConnection settings cache use = do
   connect settings daemon $ \connection verified -> do
     let identity = daemonIdentity verified
     catalog <- case cache of
-      Just previous@(Catalog cached _) | cached == identity -> pure previous
-      _ -> Catalog identity <$> withSchemaDocuments settings verified compileCatalog
+      Just previous@(Catalog cached _ _) | cached == identity -> pure previous
+      _ -> Catalog identity (daemonVersion verified) <$> withSchemaDocuments settings verified compileCatalog
     use (LiveConnection connection catalog) (daemonVersion verified)
 
 awaitReady :: TVar BridgeState -> STM BridgeState
@@ -116,7 +134,7 @@ awaitReady state = do
 
 listTools :: Bridge -> IO [ExecutableTool]
 listTools (Bridge state) =
-  atomically (maybe [] (registryTools . registryOf) . cachedCatalog <$> awaitReady state)
+  maybe [] (registryTools . registryOf) . cachedCatalog <$> readTVarIO state
 
 callTool :: Duration -> Bridge -> Text -> Object -> IO (Either BridgeError (Outcome Value))
 callTool duration (Bridge state) name arguments = do
@@ -130,10 +148,17 @@ callTool duration (Bridge state) name arguments = do
 invoke :: Duration -> LiveConnection -> Text -> Object -> IO (Either BridgeError (Outcome Value))
 invoke duration (LiveConnection connection catalog) name arguments =
   case lookupTool name (registryOf catalog) of
-    Nothing -> pure (Left (AdmissionFailed (UnknownTool name)))
+    Nothing -> pure (Left (AdmissionFailed unavailable))
     Just tool -> case admit tool arguments of
       Left reason -> pure (Left (AdmissionFailed reason))
       Right request -> Right <$> dispatch duration connection request
+  where
+    unavailable = case find ((== name) . toolNameFor) (Map.keys controlMethods) of
+      Just method -> case controlSelection method (compilationOf catalog) of
+        Unsupported reason -> IncompatibleControl ("This control is incompatible with the current Codex schema. " <> T.pack reason)
+        Missing -> IncompatibleControl "This control is absent from the current Codex schema. Check codex_help for version and mode."
+        _ -> UnknownTool name
+      Nothing -> UnknownTool name
 
 inspect :: Discovery -> (VerifiedDaemon -> IO ()) -> IO ()
 inspect settings run = do

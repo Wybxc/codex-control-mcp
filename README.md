@@ -25,7 +25,7 @@ brew upgrade codex-mcp
 
 **From source**
 
-Requires GHC 9.6 or later and Cabal.
+Requires GHC 9.6 or later, Cabal, and Git. Cabal fetches the pinned MCP SDK source and applies a compatibility fix for the legacy `initialize` response.
 
 ```sh
 git clone https://github.com/Wybxc/codex-control-mcp.git
@@ -92,17 +92,21 @@ For clients running on another machine or in the cloud, see [Remote MCP access](
 
 | Tool | Purpose |
 | --- | --- |
-| `codex_thread_list` | Find existing tasks |
+| `codex_thread_list` | Find existing threads and their IDs |
 | `codex_thread_read` | Inspect a thread |
 | `codex_thread_start` / `codex_thread_resume` | Create or resume a thread |
 | `codex_turn_start` | Send a new task |
+| `codex_thread_turns_list` | Check the progress and status of turns |
 | `codex_turn_steer` | Redirect a running turn |
-| `codex_turn_interrupt` | Stop a running turn |
+| `codex_turn_interrupt` | Request interruption of a running turn |
 | `codex_thread_goal_get` | Inspect a thread's goal |
+| `codex_help` | Check the connection, Codex version, and availability of specific controls |
 
 Other available tools cover thread history, goal management, renaming and archiving. The tool catalog is generated from the running Codex version. Add `--experimental` to the server command to include supported experimental methods and fields.
 
-A typical workflow is to find or resume a thread, start a turn, and inspect its progress. Open the same thread in an official Codex client when approval or user input is required.
+Find a stored thread or create one. Resume a stored thread when needed, then pass its `thread.id` as `threadId` to `codex_turn_start`. Save the returned `turn.id` and check the turn status to confirm completion. A turn start acknowledges submission. Use a persistent thread Goal to track longer-running work across turns. Open the same thread in an official Codex client to handle approvals and interactive input.
+
+Each control links to the [official App Server reference](https://learn.chatgpt.com/docs/app-server). Follow the MCP input schema for the arguments this bridge accepts. Call `codex_help` with `{}` to check the connection or with `{"tools":["thread/start","codex_turn_start","turn/steer"]}` to look up several controls by exact MCP or native RPC name. Help is available while the bridge starts or reconnects and labels a disconnected catalog as historical. Where the version format is recognized, help also shows a candidate release-specific reference alongside the [official Markdown](https://learn.chatgpt.com/docs/app-server.md).
 
 To work in a new project directory, open that directory in an official Codex client and create a thread there, then find it through MCP. Project trust and permission settings remain under the official client's control.
 
@@ -178,7 +182,7 @@ Remote authentication and authorization are the responsibility of the tunnel or 
 | --- | --- |
 | Cannot connect to Codex | Start the managed daemon and run `codex-mcp status`. Check stderr and PATH. |
 | Custom Codex installation | Use `--codex PATH` for discovery, `--managed-codex PATH` for a matching schema generator, or `--codex-socket PATH` for an existing daemon socket. |
-| A tool is missing | Run `codex-mcp schema list` (with `--experimental` if enabled on the server). |
+| A tool is missing | Query its name with `codex_help` or run `codex-mcp schema list` (with `--experimental` if enabled on the server). |
 | A task is waiting | Open the thread in an official client to handle approvals or input requests. |
 | A call times out or disconnects | Inspect the thread before retrying if the outcome is unknown. Set the deadline with `--rpc-timeout SECONDS`. |
 
