@@ -8,11 +8,24 @@ The bridge connects to the Codex Managed Daemon, so MCP clients and official Cod
 
 ### 1. Install
 
-Requirements:
+You need macOS or Linux and a Codex CLI with Managed Daemon support (tested with Codex 0.175.0).
 
-- macOS or Linux
-- A Codex CLI with Managed Daemon support (tested with Codex 0.175.0)
-- GHC 9.6 or later and Cabal, to build from source
+**Homebrew**
+
+```sh
+brew install wybxc/tap/codex-mcp
+```
+
+To upgrade:
+
+```sh
+brew update
+brew upgrade codex-mcp
+```
+
+**From source**
+
+Requires GHC 9.6 or later and Cabal.
 
 ```sh
 git clone https://github.com/Wybxc/codex-control-mcp.git
@@ -20,7 +33,7 @@ cd codex-control-mcp
 cabal install exe:codex-mcp
 ```
 
-Make sure both `codex` and `codex-mcp` are on your PATH.
+Make sure both `codex` and `codex-mcp` are on your PATH. The Homebrew formula installs the bridge, not the Codex CLI.
 
 ### 2. Start Codex
 
