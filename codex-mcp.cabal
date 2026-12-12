@@ -1,13 +1,14 @@
 cabal-version: 3.0
 name: codex-mcp
-version: 0.3.0.2
+version: 0.3.1.0
 synopsis: MCP bridge for the Codex Managed App Server
 license: Apache-2.0
 license-file: LICENSE
 build-type: Simple
-extra-doc-files: README.md
+extra-doc-files: README.md docs/events-trust-boundary.md
 extra-source-files:
   cabal.project
+  test/fixtures/webhook-https.py
   test/fixtures/codex-0.175.0/README.md
   test/fixtures/codex-0.175.0/LICENSE
   test/fixtures/codex-0.175.0/stable/*.json
@@ -29,12 +30,12 @@ library
 library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, CodexEvents, JsonRpc, Rpc, Schema, SchemaDocument, TurnControl, TurnObserver, MCP.Runtime, MCP.Events, MCP.Webhook
-  other-modules: Paths_codex_mcp, McpHttp, CodexReconcile, MCP.Stdio, MCP.Http, MCP.Tools, MCP.EventStore, ToolPolicy, Transport
+  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, CodexEvents, JsonRpc, Rpc, Schema, SchemaDocument, TurnControl, TurnObserver, MCP.Runtime, MCP.Events, MCP.Webhook, MCP.Callback, MCP.Egress
+  other-modules: Paths_codex_mcp, PrivateSocket, McpHttp, CodexReconcile, MCP.Stdio, MCP.Http, MCP.Tools, MCP.EventStore, ToolPolicy, Transport
   autogen-modules: Paths_codex_mcp
   build-depends:
     async, containers, crypton >=2 && <3, directory, filepath, http-types,
-    network, network-uri, process,
+    iproute >=1.7.8 && <2, network, network-uri, process,
     retry, scientific, stm, temporary, transformers, unix, vector, time, wai, wai-extra >=3.1.6 && <3.2, warp, websockets,
     ram
 
@@ -52,7 +53,7 @@ test-suite bridge-tests
   type: exitcode-stdio-1.0
   hs-source-dirs: test
   main-is: Main.hs
-  other-modules: EventsTests
+  other-modules: EventsTests, WebhookHttpsTests
   ghc-options: -threaded
   build-tool-depends: codex-mcp:codex-mcp
-  build-depends: bridge-internal, async, containers, stm, process, filepath, network, temporary, time, tasty, tasty-hunit, tasty-quickcheck
+  build-depends: bridge-internal, async, containers, directory, stm, process, filepath, network, temporary, time, tasty, tasty-hunit, tasty-quickcheck

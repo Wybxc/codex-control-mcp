@@ -205,6 +205,14 @@ mkdir -m 700 "$HOME/.codex-mcp-events"
 
 Add `--private-events-state /absolute/path/to/.codex-mcp-events` to your bridge's `serve stdio` or `serve http` arguments. Run a single bridge per state directory. The directory stores subscriptions and webhook signing keys, so keep it outside directories shared with other users. Use a private Tunnel or an authenticated HTTP gateway. The host needs outbound HTTPS and `/usr/bin/curl` for callback verification and delivery.
 
+**Strict Public is the default.** With just the state flag, the Bridge checks every address returned by system DNS before each connection and pins the approved set. Empty answers and any non-public address fail. This requires working public DNS and a network that preserves the selected address. Fake-IP and transparent retargeting can break those assumptions.
+
+**Private Authorized is a separate opt-in for private integrations.** Add one `--private-webhook-origin HTTPS_ORIGIN` per independently verified origin. The first flag restricts all callbacks to the listed origins and switches them to ordinary HTTPS using host DNS and routing. Every path and query on an approved origin is in scope. All other origins are denied, including public ones. This mode can connect to private addresses and does **not** implement the [OpenAI public-address checks and pinning](https://developers.openai.com/plugins/build/mcp-events#verify-the-callback). No ChatGPT callback origin has been verified here.
+
+Both modes check the owner, verify the original TLS host and signed challenge, and refuse redirects. For a Tunnel, put the flags directly after `serve stdio` in `--mcp.command`. They work under `env -i`. The HTTP `--allow-origin` setting only concerns incoming browser requests. `codex_help` reports the active mode and redacted failure counts.
+
+Use a fresh owner-only state directory when changing modes. **Restarting with a shorter private list deletes removed destinations’ subscriptions and keys.** To pause or revoke all, stop Events by omitting both kinds of flags. Retire the old state before enabling a new policy. See [origin syntax, revocation and rollback](docs/events-trust-boundary.md) before switching. The ChatGPT instructions below assume Strict Public and a verified network path.
+
 Rescan the MCP server in your ChatGPT plugin and check that the Events section appears. In a Work chat on the web, in desktop Work with Cloud selected, or with a dot, ask to subscribe and specify what to do when an event arrives. For example:
 
 > Watch all conversations visible through this Codex bridge for `codex.turn.finished` and `codex.turn.needs_attention`. Tell me which conversation changed. Look up details only when needed, and leave approvals and task creation to me.

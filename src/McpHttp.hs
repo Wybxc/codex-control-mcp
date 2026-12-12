@@ -1,4 +1,4 @@
-module McpHttp (Http (..), HttpEndpoint (..), runHttp, ensurePrivate, checkAncestors) where
+module McpHttp (Http (..), HttpEndpoint (..), runHttp) where
 
 import Config (Loopback, Port, bindAddress, portNumber)
 import Control.Concurrent.STM
@@ -16,20 +16,15 @@ import Data.Text (Text)
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import MCP.Runtime (Owner (..))
 import Network.HTTP.Types
-import qualified Network.Socket as Socket
 import qualified Network.Wai as Wai
 import qualified Network.Wai.Handler.Warp as Warp
 import Network.Wai.Middleware.RequestSizeLimit
   (defaultRequestSizeLimitSettings, requestSizeLimitMiddleware, setMaxLengthForRequest, setOnLengthExceeded)
-import System.Directory (canonicalizePath, removeFile)
-import System.FilePath (takeDirectory, takeFileName, (</>))
+import PrivateSocket (ensurePrivate, withPrivateSocket)
 import System.IO (hClose)
-import System.IO.Error (catchIOError, isDoesNotExistError)
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.IO as PosixIO
 import System.Posix.Signals (Handler (CatchOnce), installHandler, sigTERM)
-import System.Posix.Types (UserID)
-import System.Posix.User (getEffectiveUserID)
 
 data HttpEndpoint = Unix FilePath | LoopbackTCP Loopback Port FilePath
 data Http = Http HttpEndpoint [Text]
@@ -48,7 +43,7 @@ runHttp (Http endpoint origins) build = do
   case endpoint of
     Unix path ->
       let owner = Owner "unix-owner" in serve owner (const (Just owner)) ["localhost"] (\app ->
-        withHttpSocket path (\socket -> Warp.runSettingsSocket warp socket app))
+        withPrivateSocket path (\socket -> Warp.runSettingsSocket warp socket app))
     LoopbackTCP address listenPort tokenFile -> do
       (owner, auth) <- tokenAuth <$> readToken tokenFile
       let n = portNumber listenPort
@@ -92,54 +87,6 @@ checkOrigin origins app req reply =
     [] -> app req reply
     [origin] | origin `elem` map encodeUtf8 origins -> app req reply
     _ -> sendError reply status403 "Invalid Origin"
-
-ensurePrivate :: String -> (Posix.FileStatus -> Bool) -> Posix.FileStatus -> IO ()
-ensurePrivate label kind info = do
-  owner <- getEffectiveUserID
-  unless (kind info && Posix.fileOwner info == owner &&
-    Posix.intersectFileModes (Posix.fileMode info)
-      (Posix.unionFileModes Posix.groupModes Posix.otherModes) == Posix.nullFileMode) $
-    fail (label <> " must belong to the server user and disallow group and other access")
-
-withHttpSocket :: FilePath -> (Socket.Socket -> IO a) -> IO a
-withHttpSocket path run = do
-  directory <- canonicalizePath (takeDirectory path)
-  Posix.getFileStatus directory >>= ensurePrivate "MCP socket directory" Posix.isDirectory
-  owner <- getEffectiveUserID
-  checkAncestors owner (takeDirectory directory)
-  let socketPath = directory </> takeFileName path
-      bind = do
-        socket <- Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol
-        (do
-            Socket.bind socket (Socket.SockAddrUnix socketPath)
-            info <- Posix.getSymbolicLinkStatus socketPath
-            pure (socket, fileIdentity info)
-          ) `onException` Socket.close socket
-      release (socket, identity) = do
-        Socket.close socket
-        catchIOError
-          (do
-              info <- Posix.getSymbolicLinkStatus socketPath
-              if fileIdentity info == identity then removeFile socketPath else pure ()
-          ) $ \err -> unless (isDoesNotExistError err) (ioError err)
-  bracket bind release $ \(socket, _) -> do
-    Posix.setFileMode socketPath (Posix.unionFileModes Posix.ownerReadMode Posix.ownerWriteMode)
-    Socket.listen socket 32
-    run socket
-  where
-    fileIdentity info = (Posix.deviceID info, Posix.fileID info)
-
-checkAncestors :: UserID -> FilePath -> IO ()
-checkAncestors owner directory = do
-  info <- Posix.getFileStatus directory
-  let mode = Posix.fileMode info
-      sharedWrite = Posix.intersectFileModes mode
-        (Posix.unionFileModes Posix.groupWriteMode Posix.otherWriteMode)
-      sticky = Posix.intersectFileModes mode 0o1000 /= Posix.nullFileMode
-  unless (Posix.fileOwner info `elem` [0, owner] && (sharedWrite == Posix.nullFileMode || sticky)) $
-    fail "MCP socket ancestors must prevent other users from replacing the private directory"
-  let parent = takeDirectory directory
-  unless (parent == directory) (checkAncestors owner parent)
 
 checkHost :: [BS.ByteString] -> Wai.Middleware
 checkHost accepted app req reply

@@ -22,25 +22,32 @@ import JsonRpc
 import Rpc
 import Schema
 import SchemaDocument
+import System.Directory (findExecutable)
 import System.Exit (ExitCode (..))
 import System.IO (hFlush)
 import System.Process (StdStream (CreatePipe), proc, readProcessWithExitCode,
-                       std_err, std_in, std_out, withCreateProcess)
+                       env, readCreateProcessWithExitCode, std_err, std_in, std_out, withCreateProcess)
 import System.Timeout (timeout)
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty hiding (after)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import qualified Test.Tasty.QuickCheck as QC
 import qualified TurnControl as TurnControl
 import qualified TurnObserver as Turn
+import qualified WebhookHttpsTests
 
 main :: IO ()
-main = defaultMain $ testGroup "bridge"
+main = WebhookHttpsTests.fixtureTest >>= \loopback -> defaultMain (testGroup "bridge" (tests ++ loopback))
+
+tests :: [TestTree]
+tests =
   [ EventsTests.tests
   , testCase "legacy CLI permission options are rejected" testLegacyOptions
   , testGroup "MCP documentation"
       [ testCase "starting, offline, and empty catalogs have honest help" testHelpStates
       , testCase "exact batch help shares links and reports compatibility" testHelpBatch
       , localTest "stdio initialize, discovery, and help work without a daemon" testMcpDocumentation
+      , localTest "private webhook grants require Events and explicit valid flags under env -i" testWebhookConfig
       ]
   , testGroup "schema and codec"
       [ testCase "closed local, cross-file and mutually recursive references" testReferences
@@ -223,6 +230,28 @@ testMcpDocumentation = withCreateProcess fixture $ \childIn childOut _ _ -> case
   where
     fixture = (proc "codex-mcp" ["serve", "stdio", "--codex", "/dev/null/codex"])
       {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
+
+testWebhookConfig :: IO ()
+testWebhookConfig = withSystemTempDirectory "events-cli" $ \dir -> do
+  binary <- findExecutable "codex-mcp" >>= maybe (fail "Expected test executable") pure
+  let start environment args = readCreateProcessWithExitCode ((proc binary (["serve", "stdio", "--codex", "/dev/null/codex"] ++ args))
+        {env = Just environment}) ""
+      events = ["--private-events-state", dir]
+      grant host = ["--private-webhook-origin", host]
+      good = grant "https://one.test" ++ grant "https://two.test:443"
+      reject environment args expected = do
+        (status, _, errors) <- start environment args
+        assertBool "invalid startup must fail closed with a redacted migration error"
+          (status /= ExitSuccess && expected `isInfixOf` errors && not ("sensitive-fixture" `isInfixOf` errors))
+  reject [] good "--private-events-state"
+  reject [] ["--private-events-state", ""] "Events state directory must not be empty"
+  reject [] (events ++ good ++ grant "") "Invalid --private-webhook-origin"
+  reject [] (events ++ good ++ grant "https://one.test/sensitive-fixture") "Invalid --private-webhook-origin"
+  reject [] (events ++ ["--trusted-webhook-egress-socket", "/sensitive-fixture"]) "was removed"
+  reject [("CODEX_MCP_WEBHOOK_CONNECT_PROXY", "sensitive-fixture")] (events ++ good) "is retired"
+  (status, _, _) <- start [] (events ++ good)
+  status @?= ExitSuccess
+  reject [] events "another callback policy"
 
 testReferences :: IO ()
 testReferences = do

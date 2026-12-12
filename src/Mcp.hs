@@ -1,4 +1,8 @@
-module Mcp (Http (..), HttpEndpoint (..), serveStdio, serveHttp, serveStdioWithEvents, serveHttpWithEvents) where
+module Mcp
+  ( Http (..), HttpEndpoint (..), EventsConfig (..)
+  , serveStdio, serveHttp, serveStdioWithEvents, serveHttpWithEvents
+  , serveStdioConfigured, serveHttpConfigured
+  ) where
 
 import Config (Duration, version)
 import Data.Aeson
@@ -12,7 +16,7 @@ import qualified Bridge
 import Daemon (Discovery, experimental)
 import qualified Documentation as Docs
 import qualified MCP.Events as Events
-import MCP.Webhook (checkCurl, curlPost)
+import MCP.Egress (loadWebhook)
 import qualified MCP.Http as Http
 import qualified MCP.Stdio as Stdio
 import MCP.Runtime
@@ -23,26 +27,36 @@ import Bridge (Outcome (..), FailureReason (..))
 import Schema
 import qualified TurnControl as Turn
 
+data EventsConfig = EventsConfig !FilePath ![Text]
+
 serveStdio :: Discovery -> Duration -> IO ()
-serveStdio settings duration = serveStdioWithEvents settings duration Nothing
+serveStdio settings duration = serveStdioConfigured settings duration Nothing
 
 serveStdioWithEvents :: Discovery -> Duration -> Maybe FilePath -> IO ()
-serveStdioWithEvents settings duration eventDirectory =
-  let principal = Owner "stdio-owner" in withRuntime settings duration eventDirectory principal $ \runtime ->
+serveStdioWithEvents settings duration path = serveStdioConfigured settings duration (fmap (`EventsConfig` []) path)
+
+serveStdioConfigured :: Discovery -> Duration -> Maybe EventsConfig -> IO ()
+serveStdioConfigured settings duration config =
+  let principal = Owner "stdio-owner" in withRuntime settings duration config principal $ \runtime ->
     Stdio.serve runtime principal
 
 serveHttp :: Discovery -> Duration -> Http -> IO ()
-serveHttp settings duration = serveHttpWithEvents settings duration Nothing
+serveHttp settings duration = serveHttpConfigured settings duration Nothing
 
 serveHttpWithEvents :: Discovery -> Duration -> Maybe FilePath -> Http -> IO ()
-serveHttpWithEvents settings duration eventDirectory http = runHttp http $ \principal authorize run ->
-  withRuntime settings duration eventDirectory principal $ \runtime ->
+serveHttpWithEvents settings duration path = serveHttpConfigured settings duration (fmap (`EventsConfig` []) path)
+
+serveHttpConfigured :: Discovery -> Duration -> Maybe EventsConfig -> Http -> IO ()
+serveHttpConfigured settings duration config http = runHttp http $ \principal authorize run ->
+  withRuntime settings duration config principal $ \runtime ->
     Http.application runtime authorize >>= run
 
-withRuntime :: Discovery -> Duration -> Maybe FilePath -> Owner -> (Runtime -> IO ()) -> IO ()
-withRuntime settings duration eventDirectory principal run = case eventDirectory of
+withRuntime :: Discovery -> Duration -> Maybe EventsConfig -> Owner -> (Runtime -> IO ()) -> IO ()
+withRuntime settings duration config principal run = case config of
   Nothing -> start Nothing
-  Just path -> checkCurl >> Events.withEvents path principal curlPost (start . Just)
+  Just (EventsConfig path origins) -> do
+    (policy, post) <- loadWebhook origins
+    Events.withEvents path principal policy post (start . Just)
   where
     start events = do
       signal <- newChanges

@@ -1,23 +1,30 @@
 module Main (main) where
 
 import Control.Exception (IOException, displayException, try)
+import Control.Monad (when)
 import Data.Aeson
 import qualified Data.ByteString.Lazy.Char8 as BL
+import Data.List (isPrefixOf)
 import qualified Data.Text as T
 import qualified Bridge
 import Config
 import Daemon
 import qualified Mcp
 import Options.Applicative
+import System.Environment (getArgs)
 import System.Exit (die)
 
 data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource
-data ServeConfig = ServeConfig Discovery Transport Duration (Maybe FilePath)
+data ServeConfig = ServeConfig Discovery Transport Duration (Maybe Mcp.EventsConfig)
 data Transport = Stdio | Http Mcp.Http
 data SchemaSource = LocalBundle FilePath | LiveDaemon Discovery
 
 main :: IO ()
 main = do
+  args <- getArgs
+  let retired arg = arg == "--trusted-webhook-egress-socket" || "--trusted-webhook-egress-socket=" `isPrefixOf` arg
+  when (take 1 args == ["webhook-egress"] || any retired args) $
+    die "Dedicated webhook egress was removed. Review the network and select Strict Public or explicitly authorize each --private-webhook-origin."
   commandLine <- execParser $ info (helper <*> versionOption <*> commands)
     (fullDesc <> progDesc "Expose the existing Codex Managed Daemon as MCP tools")
   result <- try (run commandLine) :: IO (Either IOException ())
@@ -30,8 +37,8 @@ run (ListSchema source) = case source of
   LocalBundle directory -> Bridge.schemaReportFromDirectory directory >>= BL.putStrLn . encode
   LiveDaemon settings -> Bridge.inspectSchema settings (BL.putStrLn . encode)
 run (Serve (ServeConfig settings transport duration events)) = case transport of
-  Stdio -> Mcp.serveStdioWithEvents settings duration events
-  Http http -> Mcp.serveHttpWithEvents settings duration events http
+  Stdio -> Mcp.serveStdioConfigured settings duration events
+  Http http -> Mcp.serveHttpConfigured settings duration events http
 
 commands :: Parser Command
 commands = hsubparser
@@ -55,7 +62,10 @@ serve = hsubparser
   )
   where
     withTransport transport = Serve <$> (ServeConfig <$> discovery <*> transport <*> timeoutOption <*> eventsOption)
-    eventsOption = optional (path "private-events-state" "DIR" "Enable webhooks for this single trusted account, with state in an owner-only directory")
+    eventsOption = optional $ Mcp.EventsConfig
+      <$> path "private-events-state" "DIR" "Enable webhooks for this single trusted account, with state in an owner-only directory"
+      <*> many (strOption (long "private-webhook-origin" <> metavar "HTTPS_ORIGIN"
+          <> help "Select Private Authorized. Trust host DNS and routing for this exact HTTPS origin. Repeat for each origin."))
     timeoutOption = option (auto >>= either readerError pure . seconds)
       (long "rpc-timeout" <> metavar "SECONDS" <> value defaultTimeout <> help "RPC response deadline (default 30 seconds)")
     http = Mcp.Http <$> endpoint
