@@ -11,7 +11,7 @@ import qualified Mcp
 import Options.Applicative
 import System.Exit (die)
 
-data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource | WebhookEgress FilePath
+data Command = Serve ServeConfig | Status Discovery | ListSchema SchemaSource
 data ServeConfig = ServeConfig Discovery Transport Duration (Maybe Mcp.EventsConfig)
 data Transport = Stdio | Http Mcp.Http
 data SchemaSource = LocalBundle FilePath | LiveDaemon Discovery
@@ -29,7 +29,6 @@ run (Status settings) =
 run (ListSchema source) = case source of
   LocalBundle directory -> Bridge.schemaReportFromDirectory directory >>= BL.putStrLn . encode
   LiveDaemon settings -> Bridge.inspectSchema settings (BL.putStrLn . encode)
-run (WebhookEgress socketPath) = Mcp.runWebhookEgress socketPath
 run (Serve (ServeConfig settings transport duration events)) = case transport of
   Stdio -> Mcp.serveStdioConfigured settings duration events
   Http http -> Mcp.serveHttpConfigured settings duration events http
@@ -38,8 +37,6 @@ commands :: Parser Command
 commands = hsubparser
   ( command "serve" (info (helper <*> serve) (progDesc "Serve the MCP protocol"))
  <> command "status" (info (helper <*> (Status <$> discovery)) (progDesc "Discover and initialize a Codex connection"))
- <> command "webhook-egress" (info (helper <*> (WebhookEgress <$> path "socket" "PATH" "Listen on an owner-only Unix socket"))
-      (progDesc "Resolve, check, and dial Events callback destinations on this host"))
  <> command "schema" (info (helper <*> schema) (progDesc "Inspect generated client request schemas"))
   )
 

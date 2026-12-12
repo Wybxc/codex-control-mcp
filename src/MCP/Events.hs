@@ -516,11 +516,10 @@ attempt events queued@(Queued epoch observedAt occurred value) sid n = do
           pure sub
       case candidate of
         Nothing -> pure Skipped
-        Just sub -> case callbackUrl (destination (identity sub)) of
-          Nothing -> atomically (note events UrlRejected) >> pure Failed
-          Just url -> case signingKey (secret sub) of
-            Nothing -> pure Skipped
-            Just signing -> send sub now url signing
+        Just sub -> case (callbackUrl (destination (identity sub)), signingKey (secret sub)) of
+          (Nothing, _) -> atomically (note events UrlRejected) >> pure Failed
+          (_, Nothing) -> pure Skipped
+          (Just url, Just signing) -> send sub now url signing
     send sub now url signing = do
       let settings = identity sub
           oldKey = do (encoded, untilTime) <- previous sub; guard (untilTime > now); signingKey encoded
@@ -535,7 +534,7 @@ attempt events queued@(Queued epoch observedAt occurred value) sid n = do
                           | status == 408 || status == 429 || (status >= 500 && status < 600) -> pure Retry
         Left problem -> do
           atomically (note events (WebhookFailure Delivery problem))
-          pure $ if problem `elem` [CallbackTimeout, ConnectionFailed, TrustedEgressFailed, DnsLookupFailed, TlsFailed] then Retry else Failed
+          pure $ if retryable problem then Retry else Failed
         _ -> pure Failed
 
 maxEventAge :: NominalDiffTime

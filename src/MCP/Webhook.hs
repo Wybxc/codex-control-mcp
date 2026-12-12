@@ -1,6 +1,6 @@
 module MCP.Webhook
   ( SigningKey, signingKey, encodedKey
-  , Post, signedPost, DeliveryError (..), callbackReason, deliveryIssue, signature, verify, digestText
+  , Post, signedPost, DeliveryError (..), callbackReason, deliveryIssue, retryable, signature, verify, digestText
   ) where
 
 import Control.Monad (guard)
@@ -17,7 +17,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import MCP.Callback (CallbackUrl, DnsRejection (..))
+import MCP.Callback (CallbackUrl, DnsRejection (..), dnsIssue)
 
 data SigningKey = SigningKey !Text !BS.ByteString deriving (Eq)
 
@@ -40,23 +40,23 @@ signature :: SigningKey -> Text -> Integer -> BS.ByteString -> BS.ByteString
 signature (SigningKey _ secret) ident timestamp body = "v1," <> BE.convertToBase BE.Base64 mac
   where mac = hmac secret (encodeUtf8 ident <> "." <> B8.pack (show timestamp) <> "." <> body) :: HMAC SHA256
 
-data DeliveryError = DnsRejected !DnsRejection | DnsLookupFailed | CallbackTimeout
+data DeliveryError = DnsRejected !DnsRejection | CallbackTimeout
   | ConnectionFailed | TrustedEgressFailed | TlsFailed | RedirectRejected | ResponseTooLarge | ChallengeFailed
   deriving (Eq, Ord, Show)
 
 callbackReason :: DeliveryError -> Text
+callbackReason (DnsRejected DnsLookupFailed) = "connection_failed"
 callbackReason (DnsRejected _) = "invalid_url"
 callbackReason CallbackTimeout = "timeout"
 callbackReason ChallengeFailed = "challenge_failed"
 callbackReason RedirectRejected = "challenge_failed"
 callbackReason _ = "connection_failed"
 
+retryable :: DeliveryError -> Bool
+retryable problem = problem `elem` [CallbackTimeout, ConnectionFailed, TrustedEgressFailed, DnsRejected DnsLookupFailed, TlsFailed]
+
 deliveryIssue :: DeliveryError -> Text
-deliveryIssue (DnsRejected DnsEmpty) = "DNS returned no addresses"
-deliveryIssue (DnsRejected DnsNonPublicIPv4) = "DNS included non-public IPv4"
-deliveryIssue (DnsRejected DnsNonPublicIPv6) = "DNS included non-public IPv6"
-deliveryIssue (DnsRejected DnsUnsupportedAddress) = "DNS included an unsupported address or port"
-deliveryIssue DnsLookupFailed = "DNS lookup failed"
+deliveryIssue (DnsRejected reason) = dnsIssue reason
 deliveryIssue CallbackTimeout = "timeout"
 deliveryIssue ConnectionFailed = "egress or connection failed"
 deliveryIssue TrustedEgressFailed = "trusted egress unavailable or refused the tunnel"
@@ -88,13 +88,9 @@ verify post target subscription key = do
   reply <- post target subscription ("msg_verification_" <> challenge) [key] body
   pure $ do
     (status, payload) <- reply
-    let echo = decodeStrict' payload >>= parseEcho
-        parseEcho (Object fields) = case fromJSON (Object fields) of
-          Success (Echo t) -> Just t
-          Error _ -> Nothing
-        parseEcho _ = Nothing
-    if status >= 200 && status < 300 && maybe False (BA.constEq nonceBytes . encodeUtf8) echo
-      then Right () else Left ChallengeFailed
+    case decodeStrict' payload of
+      Just (Echo echoed) | status >= 200 && status < 300 && BA.constEq nonceBytes (encodeUtf8 echoed) -> Right ()
+      _ -> Left ChallengeFailed
 
 newtype Echo = Echo Text
 instance FromJSON Echo where parseJSON = withObject "verification response" (fmap Echo . (.: "challenge"))

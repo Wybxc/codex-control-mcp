@@ -1,48 +1,26 @@
-module MCP.Egress (Egress, loadEgress, loadWebhookPost, curlPostWith, supportsSocketProxy, checkedSocketPath, resolvePublic, systemResolver) where
+module MCP.Egress (Egress (Local), trustedSocket, loadWebhookPost, connectionOptions, curlPostWith, supportsSocketProxy) where
 
 import Control.Exception (IOException, catch, try)
 import Control.Monad (unless, when)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as B8
-import Data.Char (isAlphaNum, isAscii)
 import Data.Foldable (toList)
-import Data.List.NonEmpty (NonEmpty)
+import Data.List (stripPrefix)
+import Data.Version (makeVersion, parseVersion)
 import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
 import MCP.Callback
 import MCP.Webhook
-import McpHttp (ensurePrivate, privateSocketPath)
-import Network.Socket (SocketType (Stream), SockAddr, addrAddress, addrSocketType, defaultHints, getAddrInfo)
+import PrivateSocket (existingWebhookSocket)
 import System.Directory (executable, getPermissions)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.FilePath (isAbsolute, normalise)
 import System.IO (hClose)
-import System.Posix.Files (getSymbolicLinkStatus, isSocket)
 import System.Process
 import System.Timeout (timeout)
-import Text.Read (readMaybe)
+import Text.ParserCombinators.ReadP (readP_to_S)
 
-data Egress = Local | TrustedSocket !FilePath
-
--- Resolve the configured socket once under the same ownership boundary as the
--- local MCP socket. Proxy URLs, credentials and non-local listeners are absent.
-loadEgress :: Maybe FilePath -> IO Egress
-loadEgress Nothing = pure Local
-loadEgress (Just path) = TrustedSocket <$> checkedSocketPath path True
-
-checkedSocketPath :: FilePath -> Bool -> IO FilePath
-checkedSocketPath path existing = validate `catch` \(_ :: IOException) ->
-  fail "Webhook egress requires an absolute socket path in a private directory"
-  where
-    valid name = isAbsolute name && length name < 104 && all (\c ->
-      isAscii c && (isAlphaNum c || c `elem` ("/._-" :: String))) name
-    validate = do
-      unless (valid path) (fail "Invalid socket path")
-      resolved <- privateSocketPath path
-      unless (valid resolved && normalise path == resolved) (fail "Invalid socket path")
-      when existing $ getSymbolicLinkStatus resolved >>= ensurePrivate "Webhook egress socket" isSocket
-      pure resolved
+data Egress = Local Resolver | TrustedSocket !FilePath
 
 curlPath :: FilePath
 curlPath = "/usr/bin/curl"
@@ -52,76 +30,57 @@ loadWebhookPost path = do
   legacy <- lookupEnv "CODEX_MCP_WEBHOOK_CONNECT_PROXY"
   when (path == Nothing && legacy /= Nothing) $
     fail "CODEX_MCP_WEBHOOK_CONNECT_PROXY was replaced by --trusted-webhook-egress-socket"
-  egress <- loadEgress path
-  available <- try (executable <$> getPermissions curlPath) :: IO (Either IOException Bool)
-  unless (either (const False) id available) $
-    fail "Events require an executable /usr/bin/curl. Install the system curl package before enabling Events."
-  case egress of
-    Local -> pure ()
-    TrustedSocket _ -> do
-      result <- try (readCreateProcessWithExitCode ((proc curlPath ["--disable", "--version"]) {env = Just []}) "")
-        :: IO (Either IOException (ExitCode, String, String))
-      case result of
-        Right (ExitSuccess, output, _) | supportsSocketProxy (B8.pack output) -> pure ()
-        _ -> fail "Trusted webhook egress requires /usr/bin/curl with libcurl 7.84 or later and UnixSockets support"
-  pure (curlPostWith systemResolver Nothing egress)
+  available <- (executable <$> getPermissions curlPath) `catch` \(_ :: IOException) -> pure False
+  unless available (fail "Events require an executable /usr/bin/curl")
+  curlPostWith Nothing <$> maybe (Local <$> systemResolver) trustedSocket path
+
+trustedSocket :: FilePath -> IO Egress
+trustedSocket path = do
+  checked <- existingWebhookSocket path `catch` \(_ :: IOException) ->
+    fail "Webhook egress requires an absolute socket path in a private directory"
+  result <- try (readCreateProcessWithExitCode ((proc curlPath ["--disable", "--version"]) {env = Just []}) "")
+    :: IO (Either IOException (ExitCode, String, String))
+  case result of
+    Right (ExitSuccess, output, _) | supportsSocketProxy output -> pure (TrustedSocket checked)
+    _ -> fail "Trusted webhook egress requires /usr/bin/curl with libcurl 7.84 or later and UnixSockets support"
 
 -- Earlier builds can interpret the proxy URL as a TCP listener on localhost.
-supportsSocketProxy :: B8.ByteString -> Bool
-supportsSocketProxy output = case B8.lines output of
-  summary : rest ->
-    let versions = [version | field <- B8.words summary, Just version <- [B8.stripPrefix "libcurl/" field]]
-        versionSupported version = case B8.split '.' version of
-          major : minor : _ -> case (readMaybe (B8.unpack major), readMaybe (B8.unpack minor)) of
-            (Just majorNumber, Just minorNumber) -> (majorNumber :: Int, minorNumber :: Int) >= (7, 84)
-            _ -> False
-          _ -> False
-    in any versionSupported versions && any (supportsFeature . B8.words) rest
+supportsSocketProxy :: String -> Bool
+supportsSocketProxy output = case map words (lines output) of
+  summary : rest -> any recent summary && any unixSockets rest
   [] -> False
   where
-    supportsFeature ("Features:" : features) = "UnixSockets" `elem` features
-    supportsFeature _ = False
+    recent field = or [v >= makeVersion [7,84] | Just version <- [stripPrefix "libcurl/" field],
+                        (v, "") <- readP_to_S parseVersion version]
+    unixSockets ("Features:" : features) = "UnixSockets" `elem` features
+    unixSockets _ = False
 
-systemResolver :: String -> IO [SockAddr]
-systemResolver host = map addrAddress <$> getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just "443")
+type Options = [(BS.ByteString, BS.ByteString)]
 
-resolvePublic :: (String -> IO [SockAddr]) -> String -> IO (Either DeliveryError (NonEmpty PublicAddress))
-resolvePublic resolve host = do
-  resolved <- try (resolve host)
-  pure $ case resolved of
-    Left (_ :: IOException) -> Left DnsLookupFailed
-    Right raw -> either (Left . DnsRejected) Right (validateAddresses raw)
+-- The same target supplies the DNS name, curl cache key and TLS identity.
+connectionOptions :: Egress -> CallbackUrl -> IO (Either DeliveryError Options)
+connectionOptions (Local resolve) target = do
+  let host = callbackHost target
+  approved <- resolvePublic resolve host
+  pure $ case approved of
+    Left problem -> Left (DnsRejected problem)
+    Right addresses ->
+      let pin = B8.pack host <> ":443:" <> B8.intercalate "," (map numericAddress (toList addresses))
+      in Right [("proxy", ""), ("noproxy", "*"), ("resolve", pin), ("connect-timeout", "4")]
+connectionOptions (TrustedSocket path) _ = do
+  available <- try (existingWebhookSocket path)
+  pure $ case available of
+    Left (_ :: IOException) -> Left TrustedEgressFailed
+    Right socket -> Right [("proxy", "socks5h://localhost" <> B8.pack socket), ("noproxy", ""), ("connect-timeout", "5")]
 
 -- The internal test suite supplies synthetic DNS and a fixture CA.
-curlPostWith :: (String -> IO [SockAddr]) -> Maybe FilePath -> Egress -> Post
-curlPostWith resolve caBundle egress = signedPost $ \target headers body -> do
-  result <- timeout 9000000 (try (perform target headers body) :: IO (Either IOException (Either DeliveryError (Int, BS.ByteString))))
-  pure $ case result of
-    Nothing -> Left CallbackTimeout
-    Just (Left _) -> Left ConnectionFailed
-    Just (Right reply) -> reply
-  where
-    perform target headers body = case egress of
-      Local -> do
-        approved <- resolvePublic resolve (callbackHost target)
-        case approved of
-          Left problem -> pure (Left problem)
-          Right addresses -> do
-            rendered <- traverse numericAddress addresses
-            case sequenceA rendered of
-              Nothing -> pure (Left ConnectionFailed)
-              Just numeric -> do
-                let pin = B8.pack (callbackHost target) <> ":443:" <> B8.intercalate "," (toList numeric)
-                sendCurl caBundle [("proxy", ""), ("noproxy", "*"), ("resolve", pin), ("connect-timeout", "4")] target headers body
-      TrustedSocket path -> do
-        available <- try (checkedSocketPath path True)
-        case available of
-          Left (_ :: IOException) -> pure (Left TrustedEgressFailed)
-          Right socket -> do
-            let proxy = "socks5h://localhost" <> B8.pack socket
-            sendCurl caBundle [("proxy", proxy), ("noproxy", ""), ("connect-timeout", "5")] target headers body
+curlPostWith :: Maybe FilePath -> Egress -> Post
+curlPostWith caBundle egress = signedPost $ \target headers body -> do
+  let perform = connectionOptions egress target >>= either (pure . Left) (\opts -> sendCurl caBundle opts target headers body)
+  result <- timeout 9000000 (perform `catch` \(_ :: IOException) -> pure (Left ConnectionFailed))
+  pure (maybe (Left CallbackTimeout) id result)
 
-sendCurl :: Maybe FilePath -> [(B8.ByteString, B8.ByteString)] -> CallbackUrl -> [BS.ByteString] -> BS.ByteString
+sendCurl :: Maybe FilePath -> Options -> CallbackUrl -> [BS.ByteString] -> BS.ByteString
   -> IO (Either DeliveryError (Int, BS.ByteString))
 sendCurl caBundle routeOptions target headers body
   | any (BS.any control . snd) options = pure (Left ConnectionFailed)

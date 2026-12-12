@@ -30,12 +30,12 @@ library
 library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, CodexEvents, JsonRpc, Rpc, Schema, SchemaDocument, TurnControl, TurnObserver, MCP.Runtime, MCP.Events, MCP.Webhook, MCP.Callback, MCP.Egress, MCP.TrustedEgress
+  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, CodexEvents, JsonRpc, Rpc, Schema, SchemaDocument, TurnControl, TurnObserver, MCP.Runtime, MCP.Events, MCP.Webhook, MCP.Callback, MCP.Egress, PrivateSocket
   other-modules: Paths_codex_mcp, McpHttp, CodexReconcile, MCP.Stdio, MCP.Http, MCP.Tools, MCP.EventStore, ToolPolicy, Transport
   autogen-modules: Paths_codex_mcp
   build-depends:
     async, containers, crypton >=2 && <3, directory, filepath, http-types,
-    network, network-uri, process,
+    iproute >=1.7.8 && <2, network, network-uri, process,
     retry, scientific, stm, temporary, transformers, unix, vector, time, wai, wai-extra >=3.1.6 && <3.2, warp, websockets,
     ram
 
@@ -48,12 +48,22 @@ executable codex-mcp
     ghc-options: -optl-Wl,-no_exported_symbols
   build-depends: codex-mcp, optparse-applicative
 
+-- Optional reference exit. Installing exe:codex-mcp does not build or run it.
+executable codex-mcp-webhook-egress
+  default-language: GHC2021
+  default-extensions: OverloadedStrings
+  hs-source-dirs: egress, src
+  main-is: Main.hs
+  other-modules: WebhookEgress, MCP.Callback, PrivateSocket
+  ghc-options: -Wall -threaded
+  build-depends: base >=4.18 && <5, async, bytestring, directory, filepath, iproute >=1.7.8 && <2, network, network-uri, text, unix
+
 test-suite bridge-tests
   import: settings
   type: exitcode-stdio-1.0
-  hs-source-dirs: test
+  hs-source-dirs: test, egress
   main-is: Main.hs
-  other-modules: EventsTests, WebhookEgressTests
+  other-modules: EventsTests, WebhookEgressTests, WebhookEgress
   ghc-options: -threaded
   build-tool-depends: codex-mcp:codex-mcp
   build-depends: bridge-internal, async, containers, directory, stm, process, filepath, network, temporary, time, tasty, tasty-hunit, tasty-quickcheck

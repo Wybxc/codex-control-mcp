@@ -1,7 +1,7 @@
 module Mcp
   ( Http (..), HttpEndpoint (..), EventsConfig (..)
   , serveStdio, serveHttp, serveStdioWithEvents, serveHttpWithEvents
-  , serveStdioConfigured, serveHttpConfigured, runWebhookEgress
+  , serveStdioConfigured, serveHttpConfigured
   ) where
 
 import Config (Duration, version)
@@ -19,7 +19,6 @@ import qualified MCP.Events as Events
 import MCP.Egress (loadWebhookPost)
 import qualified MCP.Http as Http
 import qualified MCP.Stdio as Stdio
-import MCP.TrustedEgress (runWebhookEgress)
 import MCP.Runtime
 import MCP.Tools
 import JsonRpc (JsonRpcError, errorCode, errorMessage)

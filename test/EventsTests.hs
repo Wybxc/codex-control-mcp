@@ -2,9 +2,9 @@ module EventsTests (tests, withCatalog, subscribe, eventRuntime, testOwner) wher
 
 import qualified CodexEvents as Codex
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (withAsync, wait)
+import Control.Concurrent.Async (cancel, replicateConcurrently_, withAsync, wait)
 import Control.Concurrent.STM
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, finally, try, uninterruptibleMask_)
 import Control.Monad (forM_, replicateM)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
@@ -48,6 +48,7 @@ tests = testGroup "events"
   , testCase "observation dedup reclaims expired and oldest timestamps" dedupPressure
   , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
   , testCase "Standard Webhooks signature, callback and operator policy" webhook
+  , testCase "cancelling a lookup does not wait for libc or release a busy slot" cancelLookup
   , testCase "restored deliveries, retries and refresh use the active egress policy" egressLifecycle
   , testCase "state failures are redacted and invalid subscription IDs fail before delivery" persistence
   ]
@@ -424,9 +425,17 @@ webhook = do
     dnsRejection [public, v4 address] @?= Just Callback.DnsNonPublicIPv4
   forM_ [(0,0,0,0,0,0,0,1), (0,0,0,0,0,0xffff,0x7f00,1), (0x2001,0xdb8,0,0,0,0,0,1)] $ \address ->
     dnsRejection [public, v6 address] @?= Just Callback.DnsNonPublicIPv6
+  let global6 = tupleToHostAddress6 (0x2606,0x4700,0,0,0,0,0,0x1111)
+  dnsRejection [public6, SockAddrInet6 443 0 global6 1] @?= Just Callback.DnsNonPublicIPv6
+  dnsRejection [public6, SockAddrInet6 443 1 global6 0] @?= Just Callback.DnsNonPublicIPv6
   Right approved <- pure (Callback.validateAddresses [public, public6, public])
   map Callback.publicSocketAddress (toList approved) @?= [public, public6]
-  traverse Callback.numericAddress (toList approved) >>= (@?= [Just "1.1.1.1", Just "[2606:4700::1111]"])
+  map Callback.numericAddress (toList approved) @?= ["1.1.1.1", "[2606:4700::1111]"]
+  let local host = do
+        host @?= Callback.callbackHost url
+        pure [public, public6, public]
+  Egress.connectionOptions (Egress.Local local) url >>= (@?= Right
+    [("proxy",""), ("noproxy","*"), ("resolve","callback.example.com:443:1.1.1.1,[2606:4700::1111]"), ("connect-timeout","4")])
   forM_ ["http://example.com/", "https://example.com@localhost/", "https://127.0.0.1/", "https://example.com:444/",
          "https://[::1]/", "https://0x7f.0x1/", "https://example.com/#fragment", "https://example.com/\nurl = bad"] $ \bad ->
     fmap Callback.urlText (Callback.callbackUrl bad) @?= Nothing
@@ -434,16 +443,34 @@ webhook = do
   compatible "8.7.1" "SSL IPv6 UnixSockets" @?= True
   compatible "7.83.1" "SSL IPv6 UnixSockets" @?= False
   compatible "8.7.1" "SSL IPv6" @?= False
+  compatible "invalid" "UnixSockets" @?= False
   Webhook.verify (\_ _ _ _ _ -> pure (Right (200, "{\"challenge\":\"wrong\"}"))) url "sub-test" key
     >>= (@?= Left Webhook.ChallengeFailed)
   BS.length (Webhook.signature key "new" 1730000000 "") @?= 47
+
+cancelLookup :: IO ()
+cancelLookup = do
+  calls <- newTVarIO (0 :: Int)
+  release <- newEmptyTMVarIO
+  resolve <- Callback.boundedResolver $ \_ -> do
+    atomically (modifyTVar' calls (+1))
+    uninterruptibleMask_ (atomically (readTMVar release))
+    pure []
+  let lookupOne = resolve "blocked.test"
+  withAsync (replicateConcurrently_ 8 lookupOne) $ \clients ->
+    (do
+      timeout 2000000 (atomically (readTVar calls >>= check . (== 8))) >>= (@?= Just ())
+      timeout 500000 (cancel clients) >>= (@?= Just ())
+      timeout 100000 lookupOne >>= (@?= Nothing)
+      readTVarIO calls >>= (@?= 8)
+    ) `finally` atomically (putTMVar release ())
+  timeout 1000000 lookupOne >>= (@?= Just [])
 
 egressLifecycle :: IO ()
 egressLifecycle = withCatalog $ \dir catalog -> do
   lookups <- newTQueueIO
   answers <- newTQueueIO
   calls <- newTVarIO (0 :: Int)
-  strict <- Egress.loadEgress Nothing
   let prime target sid wid keys raw = do
         atomically (modifyTVar' calls (+ 1))
         fakePost (\_ _ -> pure ()) target sid wid keys raw
@@ -466,7 +493,7 @@ egressLifecycle = withCatalog $ \dir catalog -> do
     readTVarIO calls >>= (@?= 0)
     assertBool "fixture subscription created" . isRightResult =<< add runtime owner url
   atomically $ mapM_ (writeTQueue answers) [Nothing, Just [local], Just []]
-  Events.withEvents dir testOwner (Egress.curlPostWith resolver Nothing strict) $ \events -> do
+  Events.withEvents dir testOwner (Egress.curlPostWith Nothing (Egress.Local resolver)) $ \events -> do
     (sink, _) <- atomically (Codex.beginCapture (Events.capture events) catalog)
     runtime <- eventRuntime events
     now <- getCurrentTime

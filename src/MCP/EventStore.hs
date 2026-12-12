@@ -4,8 +4,8 @@ import Control.Exception (IOException, bracket, catch, mask_, onException, try)
 import Control.Monad (unless)
 import Data.Aeson
 import qualified Data.ByteString.Lazy as BL
-import McpHttp (checkAncestors, ensurePrivate)
-import System.Directory (canonicalizePath, removeFile, renameFile)
+import PrivateSocket (ensurePrivate, privateDirectory)
+import System.Directory (removeFile, renameFile)
 import System.FilePath ((</>), takeDirectory)
 import System.IO (SeekMode (AbsoluteSeek), hClose, hFlush)
 import System.IO.Error (catchIOError, isDoesNotExistError)
@@ -13,7 +13,6 @@ import System.IO.Temp (openBinaryTempFile)
 import qualified System.Posix.Files as Files
 import System.Posix.IO
 import System.Posix.Unistd (fileSynchronise)
-import System.Posix.User (getEffectiveUserID)
 
 -- Filesystem exceptions can carry paths or other implementation details.
 stateIO :: IO a -> IO a
@@ -21,12 +20,7 @@ stateIO action = action `catch` \(_ :: IOException) -> fail "Events persistence 
 
 withStore :: FromJSON a => FilePath -> a -> (FilePath -> a -> IO b) -> IO b
 withStore path empty use = do
-  directory <- stateIO $ do
-    directory <- canonicalizePath path
-    Files.getFileStatus directory >>= ensurePrivate "Event state directory" Files.isDirectory
-    owner <- getEffectiveUserID
-    checkAncestors owner (takeDirectory directory)
-    pure directory
+  directory <- stateIO (privateDirectory path)
   let lockPath = directory </> "events.lock"
       statePath = directory </> "events.json"
   bracket (stateIO (openFd lockPath ReadWrite defaultFileFlags {creat = Just 0o600, nofollow = True})) (stateIO . closeFd) $ \fd -> do

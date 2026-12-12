@@ -1,17 +1,20 @@
 module MCP.Callback
-  ( CallbackUrl, callbackUrl, urlText, callbackHost
-  , DnsRejection (..), PublicAddress, validateAddresses, numericAddress, publicSocketAddress
+  ( CallbackUrl, callbackUrl, urlText, callbackHost, validCallbackHost
+  , DnsRejection (..), dnsIssue, PublicAddress, validateAddresses, numericAddress, publicSocketAddress
+  , Resolver, resolvePublic, systemResolver, boundedResolver
   ) where
 
+import Control.Concurrent.Async (async, wait)
+import Control.Concurrent.QSem (newQSem, signalQSem, waitQSem)
+import Control.Exception (IOException, catch, finally, mask, onException)
 import Control.Monad (guard)
-import Data.Bits
 import qualified Data.ByteString.Char8 as B8
 import Data.Char (isAscii, isAsciiLower, isAsciiUpper, isDigit, isHexDigit)
+import Data.IP (IP (..), fromHostAddress, fromHostAddress6, isMatchedTo, toSockAddr)
 import Data.List (nub)
 import Data.List.NonEmpty (NonEmpty, nonEmpty)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Word (Word8, Word16, Word32)
 import Network.Socket
 import Network.URI (URI (..), URIAuth (..), parseURI)
 
@@ -29,76 +32,80 @@ callbackUrl url = do
   uri <- parseURI (T.unpack url)
   auth <- uriAuthority uri
   let host = uriRegName auth
-      labels = T.splitOn "." (T.pack host)
   guard (uriScheme uri == "https:" && null (uriUserInfo auth) && null (uriFragment uri)
     && uriPort auth `elem` ["", ":443"])
-  guard (length host <= 253 && length labels >= 2 && all validLabel labels)
-  tld <- case reverse labels of label : _ -> Just label; _ -> Nothing
-  -- Curl accepts alternate IPv4 spellings such as 0x7f.0x1.
-  let numericHex = maybe False (T.all isHexDigit) (T.stripPrefix "0x" (T.toLower tld))
-  guard (T.any letter tld && not numericHex)
+  guard (validCallbackHost host)
   pure (CallbackUrl url host)
+
+validCallbackHost :: String -> Bool
+validCallbackHost host = length host <= 253 && case reverse (T.splitOn "." (T.pack host)) of
+  labels@(tld : _ : _) -> all validLabel labels && T.any letter tld &&
+    -- Curl accepts alternate IPv4 spellings such as 0x7f.0x1.
+    not (maybe False (T.all isHexDigit) (T.stripPrefix "0x" (T.toLower tld)))
+  _ -> False
   where
     letter c = isAsciiLower c || isAsciiUpper c
     validLabel label = not (T.null label) && T.length label <= 63 &&
       not (T.isPrefixOf "-" label || T.isSuffixOf "-" label) &&
       T.all (\c -> letter c || isDigit c || c == '-') label
 
-data DnsRejection = DnsEmpty | DnsNonPublicIPv4 | DnsNonPublicIPv6 | DnsUnsupportedAddress
+data DnsRejection = DnsLookupFailed | DnsEmpty | DnsNonPublicIPv4 | DnsNonPublicIPv6 | DnsUnsupportedAddress
   deriving (Eq, Ord, Show)
 
--- Every address in the resolver result must pass before a destination dial.
--- The constructor stays here so the dialer cannot consume raw DNS results.
-newtype PublicAddress = PublicAddress SockAddr
+dnsIssue :: DnsRejection -> Text
+dnsIssue DnsLookupFailed = "DNS lookup failed"
+dnsIssue DnsEmpty = "DNS returned no addresses"
+dnsIssue DnsNonPublicIPv4 = "DNS included non-public IPv4"
+dnsIssue DnsNonPublicIPv6 = "DNS included non-public IPv6"
+dnsIssue DnsUnsupportedAddress = "DNS included an unsupported address or port"
+
+type Resolver = String -> IO [SockAddr]
+
+systemResolver :: IO Resolver
+systemResolver = boundedResolver $ \host ->
+  map addrAddress <$> getAddrInfo (Just defaultHints {addrSocketType = Stream}) (Just host) (Just "443")
+
+-- getAddrInfo can block in a non-interruptible C call. A cancelled caller
+-- leaves only the lookup, never a dial. Hold its slot until libc returns.
+boundedResolver :: Resolver -> IO Resolver
+boundedResolver resolve = do
+  slots <- newQSem 8
+  pure $ \host -> mask $ \restore -> do
+    waitQSem slots
+    let release = signalQSem slots
+    job <- async (restore (resolve host) `finally` release) `onException` release
+    restore (wait job)
+
+resolvePublic :: Resolver -> String -> IO (Either DnsRejection (NonEmpty PublicAddress))
+resolvePublic resolve host = (validateAddresses <$> resolve host)
+  `catch` \(_ :: IOException) -> pure (Left DnsLookupFailed)
+
+-- Validate the entire answer before deduplication or any destination dial.
+newtype PublicAddress = PublicAddress IP deriving (Eq)
 
 validateAddresses :: [SockAddr] -> Either DnsRejection (NonEmpty PublicAddress)
 validateAddresses addresses = do
-  candidates <- maybe (Left DnsEmpty) Right (nonEmpty (nub addresses))
-  traverse approve candidates
+  approved <- traverse approve addresses
+  maybe (Left DnsEmpty) Right (nonEmpty (nub approved))
   where
-    approve address = case address of
-      SockAddrInet 443 _ -> check DnsNonPublicIPv4
-      SockAddrInet6 443 _ _ _ -> check DnsNonPublicIPv6
-      _ -> Left DnsUnsupportedAddress
-      where check reason = if publicAddress address then Right (PublicAddress address) else Left reason
+    approve (SockAddrInet 443 raw)
+      | any (isMatchedTo ip) reserved4 = Left DnsNonPublicIPv4
+      | otherwise = Right (PublicAddress (IPv4 ip))
+      where ip = fromHostAddress raw
+    approve (SockAddrInet6 443 flow raw scope)
+      | scope /= 0 || flow /= 0 || not (isMatchedTo ip "2000::/3") ||
+        any (isMatchedTo ip) ["2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"] = Left DnsNonPublicIPv6
+      | otherwise = Right (PublicAddress (IPv6 ip))
+      where ip = fromHostAddress6 raw
+    approve _ = Left DnsUnsupportedAddress
+    reserved4 =
+      [ "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16"
+      , "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24"
+      , "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3" ]
 
 publicSocketAddress :: PublicAddress -> SockAddr
-publicSocketAddress (PublicAddress address) = address
+publicSocketAddress (PublicAddress address) = toSockAddr (address, 443)
 
-numericAddress :: PublicAddress -> IO (Maybe B8.ByteString)
-numericAddress (PublicAddress address) = do
-  (host, _) <- getNameInfo [NI_NUMERICHOST] True False address
-  pure $ fmap (B8.pack . bracketIPv6) host
-  where
-    bracketIPv6 name = case address of
-      SockAddrInet6 {} -> "[" ++ name ++ "]"
-      _ -> name
-
-publicAddress :: SockAddr -> Bool
-publicAddress (SockAddrInet _ host) =
-  not (any (contains (pack4 (hostAddressToTuple host))) ipv4Reserved)
-publicAddress (SockAddrInet6 _ _ host scope) =
-  let (first, second, _, _, _, _, _, _) = hostAddress6ToTuple host in
-  scope == 0 && first .&. 0xe000 == 0x2000 &&
-  not (any (contains (pack6 first second)) ipv6Reserved)
-publicAddress _ = False
-
-contains :: Word32 -> (Word32, Int) -> Bool
-contains address (prefix, bits) =
-  address `shiftR` (32 - bits) == prefix `shiftR` (32 - bits)
-
-pack4 :: (Word8, Word8, Word8, Word8) -> Word32
-pack4 (a,b,c,d) = foldl' (\acc v -> (acc `shiftL` 8) .|. fromIntegral v) 0 [a,b,c,d]
-
-pack6 :: Word16 -> Word16 -> Word32
-pack6 a b = (fromIntegral a `shiftL` 16) .|. fromIntegral b
-
-ipv4Reserved, ipv6Reserved :: [(Word32, Int)]
-ipv4Reserved = [(pack4 address, bits) | (address, bits) <-
-  [ ((0,0,0,0),8), ((10,0,0,0),8), ((100,64,0,0),10), ((127,0,0,0),8)
-  , ((169,254,0,0),16), ((172,16,0,0),12), ((192,0,0,0),24), ((192,0,2,0),24)
-  , ((192,88,99,0),24), ((192,168,0,0),16), ((198,18,0,0),15)
-  , ((198,51,100,0),24), ((203,0,113,0),24), ((224,0,0,0),3)
-  ]]
-ipv6Reserved = [(pack6 a b, bits) | (a,b,bits) <-
-  [(0x2001,0,23), (0x2001,0xdb8,32), (0x2002,0,16), (0x3fff,0,20)]]
+numericAddress :: PublicAddress -> B8.ByteString
+numericAddress (PublicAddress (IPv4 ip)) = B8.pack (show ip)
+numericAddress (PublicAddress (IPv6 ip)) = B8.pack ("[" ++ show ip ++ "]")

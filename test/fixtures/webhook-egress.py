@@ -29,13 +29,14 @@ class Handler(socketserver.BaseRequestHandler):
                 return
             method, path, _ = start.strip().split()
             fields = headers(inp)
+            assert fields[b"host"].split(b":")[0].lower() == tls.sni
             if path == b"/pin":
                 respond(tls, b"200 OK", b"pinned")
                 return
             raw = inp.read(int(fields[b"content-length"]))
             signed = b".".join([fields[b"webhook-id"], fields[b"webhook-timestamp"], raw])
             expected = b"v1," + base64.b64encode(hmac.digest(KEY, signed, hashlib.sha256))
-            assert method == b"POST" and fields[b"host"].lower() in {b"callback.test", b"v6.test"}
+            assert method == b"POST" and fields[b"host"].lower() == tls.sni
             assert hmac.compare_digest(fields[b"webhook-signature"], expected)
             if path == b"/redirect":
                 tls.sendall(b"HTTP/1.1 302 Found\r\nLocation: https://redirect.test/\r\n"
@@ -94,7 +95,11 @@ def certificate(directory):
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(directory / "ca.pem", directory / "key.pem")
-    context.set_servername_callback(lambda _, name, __: print("SNI " + str(name), flush=True))
+    def record_sni(peer, name, _):
+        peer.sni = name.lower().encode("ascii")
+        print("SNI " + name, flush=True)
+
+    context.set_servername_callback(record_sni)
     return context
 
 
@@ -107,14 +112,12 @@ class IPv6Origin(Origin):
 
 
 context = certificate(Path(sys.argv[1]))
-with Origin(("127.0.0.1", 0), Handler) as ipv4, \
-        IPv6Origin(("::1", 0), Handler) as ipv6, socket.socket(socket.AF_INET6) as refused:
-    for server in (ipv4, ipv6):
-        server.tls = context
-        print(server.server_address[1], flush=True)
-    # Reserve the IPv6 side of the IPv4 origin's port without listening.
-    # Both the direct curl pin and the delegated dial hit only our sockets.
+with Origin(("127.0.0.1", 0), Handler) as ipv4, socket.socket(socket.AF_INET6) as refused:
+    # Reserve the refused address before selecting the other origin's port.
     refused.bind(("::1", ipv4.server_address[1]))
-    print(refused.getsockname()[1], flush=True)
-    Thread(target=ipv6.serve_forever, daemon=True).start()
-    ipv4.serve_forever()
+    with IPv6Origin(("::1", 0), Handler) as ipv6:
+        for server in (ipv4, ipv6):
+            server.tls = context
+            print(server.server_address[1], flush=True)
+        Thread(target=ipv6.serve_forever, daemon=True).start()
+        ipv4.serve_forever()
