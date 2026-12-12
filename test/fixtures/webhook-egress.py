@@ -1,4 +1,4 @@
-"""Loopback CONNECT and TLS fixture. It never resolves or forwards a target."""
+"""Independent IPv4 and IPv6 TLS origins. The Bridge egress dials these sockets."""
 import base64
 import hashlib
 import hmac
@@ -9,30 +9,19 @@ import socketserver
 import ssl
 import subprocess
 import sys
-import time
 from threading import Thread
 
-EXPECTED = {b"1.1.1.1:443", b"[2606:4700::1111]:443"}
 KEY = bytes(range(24))
 
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
-        sock = self.request
-        sock.settimeout(10)
-        if self.server.connect:
-            with sock.makefile("rb", buffering=0) as inp:
-                method, authority, _ = inp.readline(4096).strip().split()
-                headers(inp)
-            print(authority.decode("ascii"), flush=True)
-            if method != b"CONNECT" or authority not in EXPECTED:
-                sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
-                return
-            sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        self.request.settimeout(12)
+        ip, port, *_ = self.request.getsockname()
+        print(f"destination {ip} {port}", flush=True)
         try:
-            tls = self.server.tls.wrap_socket(sock, server_side=True)
+            tls = self.server.tls.wrap_socket(self.request, server_side=True)
         except (ssl.SSLError, ConnectionResetError):
-            # The hostname or trust store mismatch cases stop at TLS.
             return
         with tls, tls.makefile("rb") as inp:
             start = inp.readline(4096)
@@ -40,27 +29,40 @@ class Handler(socketserver.BaseRequestHandler):
                 return
             method, path, _ = start.strip().split()
             fields = headers(inp)
-            if not self.server.connect:
-                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\npinned")
+            if path == b"/pin":
+                respond(tls, b"200 OK", b"pinned")
                 return
             raw = inp.read(int(fields[b"content-length"]))
             signed = b".".join([fields[b"webhook-id"], fields[b"webhook-timestamp"], raw])
             expected = b"v1," + base64.b64encode(hmac.digest(KEY, signed, hashlib.sha256))
-            assert method == b"POST" and fields[b"host"].lower() == b"callback.test"
-            assert fields[b"x-mcp-subscription-id"] == b"sub-test"
+            assert method == b"POST" and fields[b"host"].lower() in {b"callback.test", b"v6.test"}
             assert hmac.compare_digest(fields[b"webhook-signature"], expected)
             if path == b"/redirect":
                 tls.sendall(b"HTTP/1.1 302 Found\r\nLocation: https://redirect.test/\r\n"
                             b"Content-Length: 0\r\n\r\n")
             elif path == b"/large":
-                # Omit Content-Length so the Bridge also exercises its own read cap.
                 tls.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + b"x" * 8192)
-            elif path == b"/slow":
-                time.sleep(10)
+            elif path == b"/stall":
+                print("waiting", flush=True)
+                # Wait for cancellation or the client's deadline to close the real connection.
+                try:
+                    assert not tls.recv(1)
+                except (ssl.SSLError, ConnectionResetError):
+                    pass
+                print("closed", flush=True)
             else:
-                response = json.dumps({"challenge": json.loads(raw)["challenge"]}).encode()
-                tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(response)).encode()
-                            + b"\r\n\r\n" + response)
+                body = json.loads(raw)
+                if body.get("type") == "verification":
+                    assert fields[b"webhook-id"] == b"msg_verification_" + body["challenge"].encode()
+                    respond(tls, b"200 OK", json.dumps({"challenge": body["challenge"]}).encode())
+                else:
+                    assert fields[b"webhook-id"] == body["eventId"].encode()
+                    print("event " + body["eventId"], flush=True)
+                    if not self.server.failed_once:
+                        self.server.failed_once = True
+                        return  # The POST arrived, but no response reached the Bridge.
+                    else:
+                        respond(tls, b"200 OK", b"")
 
 
 def headers(inp):
@@ -74,11 +76,16 @@ def headers(inp):
     return fields
 
 
+def respond(tls, status, body):
+    tls.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: "
+                + str(len(body)).encode() + b"\r\n\r\n" + body)
+
+
 def certificate(directory):
     conf = directory / "openssl.conf"
     conf.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
                     "[dn]\nCN=fixture certificate\n"
-                    "[ext]\nbasicConstraints=critical,CA:TRUE\nsubjectAltName=DNS:callback.test\n")
+                    "[ext]\nbasicConstraints=critical,CA:TRUE\nsubjectAltName=DNS:callback.test,DNS:v6.test\n")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                     "-config", conf, "-keyout", directory / "key.pem", "-out", directory / "ca.pem"],
                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -88,15 +95,22 @@ def certificate(directory):
     return context
 
 
-class Fixture(socketserver.ThreadingTCPServer):
+class Origin(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+class IPv6Origin(Origin):
+    address_family = socket.AF_INET6
+
+
 context = certificate(Path(sys.argv[1]))
-with Fixture(("127.0.0.1", 0), Handler) as proxy, Fixture(("127.0.0.1", 0), Handler) as direct:
-    for server, connect in [(proxy, True), (direct, False)]:
+with Origin(("127.0.0.1", 0), Handler) as ipv4, \
+        IPv6Origin(("::1", 0), Handler) as ipv6, socket.socket(socket.AF_INET6) as refused:
+    for server in (ipv4, ipv6):
         server.tls = context
-        server.connect = connect
+        server.failed_once = False
         print(server.server_address[1], flush=True)
-    Thread(target=direct.serve_forever, daemon=True).start()
-    proxy.serve_forever()
+    refused.bind(("::1", 0))
+    print(refused.getsockname()[1], flush=True)
+    Thread(target=ipv6.serve_forever, daemon=True).start()
+    ipv4.serve_forever()

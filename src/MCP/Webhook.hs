@@ -41,7 +41,7 @@ signature (SigningKey _ secret) ident timestamp body = "v1," <> BE.convertToBase
   where mac = hmac secret (encodeUtf8 ident <> "." <> B8.pack (show timestamp) <> "." <> body) :: HMAC SHA256
 
 data DeliveryError = DnsRejected !DnsRejection | DnsLookupFailed | CallbackTimeout
-  | ConnectionFailed | TlsFailed | RedirectRejected | ResponseTooLarge | ChallengeFailed
+  | ConnectionFailed | TrustedEgressFailed | TlsFailed | RedirectRejected | ResponseTooLarge | ChallengeFailed
   deriving (Eq, Ord, Show)
 
 callbackReason :: DeliveryError -> Text
@@ -59,6 +59,7 @@ deliveryIssue (DnsRejected DnsUnsupportedAddress) = "DNS included an unsupported
 deliveryIssue DnsLookupFailed = "DNS lookup failed"
 deliveryIssue CallbackTimeout = "timeout"
 deliveryIssue ConnectionFailed = "egress or connection failed"
+deliveryIssue TrustedEgressFailed = "trusted egress unavailable or refused the tunnel"
 deliveryIssue TlsFailed = "TLS failed"
 deliveryIssue RedirectRejected = "redirect rejected"
 deliveryIssue ResponseTooLarge = "response limit exceeded"

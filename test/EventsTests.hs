@@ -1,4 +1,4 @@
-module EventsTests (tests) where
+module EventsTests (tests, withCatalog, subscribe, eventRuntime, testOwner) where
 
 import qualified CodexEvents as Codex
 import Control.Concurrent (threadDelay)
@@ -418,12 +418,10 @@ webhook = do
   forM_ ["http://example.com/", "https://example.com@localhost/", "https://127.0.0.1/", "https://example.com:444/",
          "https://[::1]/", "https://0x7f.0x1/", "https://example.com/#fragment", "https://example.com/\nurl = bad"] $ \bad ->
     fmap Callback.urlText (Callback.callbackUrl bad) @?= Nothing
-  let validEgress = either (const False) (const True) . Egress.parseEgress
-  forM_ [Nothing, Just "http://127.0.0.1:1080", Just "http://[::1]:65535"] $ \config ->
-    assertBool "Expected valid egress" (validEgress config)
-  forM_ ["", "http://localhost:1080", "socks5://127.0.0.1:1080", "http://10.0.0.1:80", "http://127.0.0.1:65536",
-         "http://127.0.0.1:0", "http://127.0.0.1:80/path", "http://user@127.0.0.1:80"] $ \config ->
-    assertBool "Expected egress rejection" (not (validEgress (Just config)))
+  let compatible version features = Egress.supportsSocketProxy ("curl fixture libcurl/" <> version <> "\nFeatures: " <> features)
+  compatible "8.7.1" "SSL IPv6 UnixSockets" @?= True
+  compatible "7.83.1" "SSL IPv6 UnixSockets" @?= False
+  compatible "8.7.1" "SSL IPv6" @?= False
   Webhook.verify (\_ _ _ _ _ -> pure (Right (200, "{\"challenge\":\"wrong\"}"))) url "sub-test" key
     >>= (@?= Left Webhook.ChallengeFailed)
   BS.length (Webhook.signature key "new" 1730000000 "") @?= 47
@@ -433,7 +431,7 @@ egressLifecycle = withCatalog $ \dir catalog -> do
   lookups <- newTQueueIO
   answers <- newTQueueIO
   calls <- newTVarIO (0 :: Int)
-  strict <- either fail pure (Egress.parseEgress Nothing)
+  strict <- Egress.loadEgress Nothing
   let prime target sid wid keys raw = do
         atomically (modifyTVar' calls (+ 1))
         fakePost (\_ _ -> pure ()) target sid wid keys raw

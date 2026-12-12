@@ -1,4 +1,4 @@
-module McpHttp (Http (..), HttpEndpoint (..), runHttp, ensurePrivate, checkAncestors) where
+module McpHttp (Http (..), HttpEndpoint (..), runHttp, ensurePrivate, checkAncestors, privateSocketPath, withPrivateSocket) where
 
 import Config (Loopback, Port, bindAddress, portNumber)
 import Control.Concurrent.STM
@@ -48,7 +48,7 @@ runHttp (Http endpoint origins) build = do
   case endpoint of
     Unix path ->
       let owner = Owner "unix-owner" in serve owner (const (Just owner)) ["localhost"] (\app ->
-        withHttpSocket path (\socket -> Warp.runSettingsSocket warp socket app))
+        withPrivateSocket path (\socket -> Warp.runSettingsSocket warp socket app))
     LoopbackTCP address listenPort tokenFile -> do
       (owner, auth) <- tokenAuth <$> readToken tokenFile
       let n = portNumber listenPort
@@ -101,14 +101,18 @@ ensurePrivate label kind info = do
       (Posix.unionFileModes Posix.groupModes Posix.otherModes) == Posix.nullFileMode) $
     fail (label <> " must belong to the server user and disallow group and other access")
 
-withHttpSocket :: FilePath -> (Socket.Socket -> IO a) -> IO a
-withHttpSocket path run = do
+privateSocketPath :: FilePath -> IO FilePath
+privateSocketPath path = do
   directory <- canonicalizePath (takeDirectory path)
-  Posix.getFileStatus directory >>= ensurePrivate "MCP socket directory" Posix.isDirectory
+  Posix.getFileStatus directory >>= ensurePrivate "Socket directory" Posix.isDirectory
   owner <- getEffectiveUserID
   checkAncestors owner (takeDirectory directory)
-  let socketPath = directory </> takeFileName path
-      bind = do
+  pure (directory </> takeFileName path)
+
+withPrivateSocket :: FilePath -> (Socket.Socket -> IO a) -> IO a
+withPrivateSocket path run = do
+  socketPath <- privateSocketPath path
+  let bind = do
         socket <- Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol
         (do
             Socket.bind socket (Socket.SockAddrUnix socketPath)

@@ -1,6 +1,6 @@
 module MCP.Callback
   ( CallbackUrl, callbackUrl, urlText, callbackHost
-  , DnsRejection (..), PublicAddress, validateAddresses, numericAddress
+  , DnsRejection (..), PublicAddress, validateAddresses, numericAddress, publicSocketAddress
   ) where
 
 import Control.Monad (guard)
@@ -62,6 +62,9 @@ validateAddresses addresses = do
           SockAddrInet {} -> DnsNonPublicIPv4
           SockAddrInet6 {} -> DnsNonPublicIPv6
           _ -> DnsUnsupportedAddress
+
+publicSocketAddress :: PublicAddress -> SockAddr
+publicSocketAddress (PublicAddress address) = address
 
 numericAddress :: PublicAddress -> IO (Maybe B8.ByteString)
 numericAddress (PublicAddress address) = do

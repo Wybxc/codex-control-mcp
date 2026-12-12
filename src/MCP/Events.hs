@@ -531,7 +531,7 @@ attempt events queued@(Queued epoch observedAt occurred value) sid n = do
                           | status == 408 || status == 429 || (status >= 500 && status < 600) -> pure Retry
         Left problem -> do
           atomically (note events (WebhookFailure Delivery problem))
-          pure $ if problem `elem` [CallbackTimeout, ConnectionFailed, DnsLookupFailed, TlsFailed] then Retry else Failed
+          pure $ if problem `elem` [CallbackTimeout, ConnectionFailed, TrustedEgressFailed, DnsLookupFailed, TlsFailed] then Retry else Failed
         _ -> pure Failed
 
 maxEventAge :: NominalDiffTime

@@ -30,7 +30,7 @@ library
 library bridge-internal
   import: settings
   hs-source-dirs: src
-  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, CodexEvents, JsonRpc, Rpc, Schema, SchemaDocument, TurnControl, TurnObserver, MCP.Runtime, MCP.Events, MCP.Webhook, MCP.Callback, MCP.Egress
+  exposed-modules: Bridge, Config, Daemon, Documentation, Mcp, CodexEvents, JsonRpc, Rpc, Schema, SchemaDocument, TurnControl, TurnObserver, MCP.Runtime, MCP.Events, MCP.Webhook, MCP.Callback, MCP.Egress, MCP.TrustedEgress
   other-modules: Paths_codex_mcp, McpHttp, CodexReconcile, MCP.Stdio, MCP.Http, MCP.Tools, MCP.EventStore, ToolPolicy, Transport
   autogen-modules: Paths_codex_mcp
   build-depends:
@@ -56,4 +56,4 @@ test-suite bridge-tests
   other-modules: EventsTests, WebhookEgressTests
   ghc-options: -threaded
   build-tool-depends: codex-mcp:codex-mcp
-  build-depends: bridge-internal, async, containers, stm, process, filepath, network, temporary, time, tasty, tasty-hunit, tasty-quickcheck
+  build-depends: bridge-internal, async, containers, directory, stm, process, filepath, network, temporary, time, tasty, tasty-hunit, tasty-quickcheck

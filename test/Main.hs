@@ -22,11 +22,11 @@ import JsonRpc
 import Rpc
 import Schema
 import SchemaDocument
-import System.Environment (getEnvironment)
+import System.Directory (findExecutable)
 import System.Exit (ExitCode (..))
 import System.IO (hFlush)
 import System.Process (StdStream (CreatePipe), proc, readProcessWithExitCode,
-                       env, std_err, std_in, std_out, withCreateProcess, waitForProcess)
+                       env, readCreateProcessWithExitCode, std_err, std_in, std_out, withCreateProcess)
 import System.Timeout (timeout)
 import Test.Tasty hiding (after)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -232,16 +232,21 @@ testMcpDocumentation = withCreateProcess fixture $ \childIn childOut _ _ -> case
 
 testInvalidWebhookEgress :: IO ()
 testInvalidWebhookEgress = do
-  parent <- getEnvironment
-  let key = "CODEX_MCP_WEBHOOK_CONNECT_PROXY"
-      child = (proc "codex-mcp" ["serve", "stdio", "--codex", "/dev/null/codex", "--private-events-state", "/dev/null"])
-        { env = Just ((key, "sensitive-fixture-value") : filter ((/= key) . fst) parent), std_err = CreatePipe }
-  withCreateProcess child $ \_ _ err process -> do
-    errors <- maybe (fail "Expected child stderr") BS.hGetContents err
-    status <- waitForProcess process
-    assertBool "invalid egress exits unsuccessfully" (status /= ExitSuccess)
-    assertBool "invalid egress is diagnosed without its contents" (
-      "CODEX_MCP_WEBHOOK_CONNECT_PROXY requires" `BS.isInfixOf` errors && not ("sensitive-fixture-value" `BS.isInfixOf` errors))
+  binary <- findExecutable "codex-mcp" >>= maybe (fail "Expected test executable") pure
+  let start environment args = readCreateProcessWithExitCode ((proc binary (["serve", "stdio", "--codex", "/dev/null/codex"] ++ args))
+        {env = Just environment}) ""
+      events = ["--private-events-state", "/dev/null"]
+      flag = ["--trusted-webhook-egress-socket", "/dev/null/sensitive-fixture-value"]
+  (status, _, errors) <- start [] (events ++ flag)
+  assertBool "the explicitly configured egress fails closed under env -i" (status /= ExitSuccess)
+  assertBool "invalid egress is diagnosed without its contents" (
+    "Webhook egress requires an absolute socket path" `isInfixOf` errors && not ("sensitive-fixture-value" `isInfixOf` errors))
+  (withoutEvents, _, _) <- start [] flag
+  assertBool "egress alone requires Events opt-in" (withoutEvents /= ExitSuccess)
+  (legacy, _, legacyError) <- start [("CODEX_MCP_WEBHOOK_CONNECT_PROXY", "sensitive-fixture-value")] events
+  assertBool "the retired setting fails without selecting the direct route" (
+    legacy /= ExitSuccess && "was replaced by --trusted-webhook-egress-socket" `isInfixOf` legacyError
+      && not ("sensitive-fixture-value" `isInfixOf` legacyError))
 
 testReferences :: IO ()
 testReferences = do
