@@ -26,7 +26,7 @@ import qualified Data.Text as T
 import Data.Time.Clock
 import GHC.Generics (Generic)
 import JsonRpc
-import MCP.Callback (CallbackPolicy (..), CallbackUrl, authorize, callbackUrl, urlText)
+import MCP.Callback (CallbackPolicy (..), CallbackUrl, authorize, callbackUrl, strictHost, urlText)
 import MCP.EventStore
 import MCP.Runtime hiding (release)
 import MCP.Webhook
@@ -399,17 +399,26 @@ verifyEndpoint :: Events -> UTCTime -> Identity -> Text -> CallbackUrl -> Signin
 verifyEndpoint events now ident sid url key = case authorize (policy events) url of
   Nothing -> pure (Left OriginDenied)
   Just target -> do
-    let cacheKey = (principal ident, destination ident, digestText (encode (encodedKey key)))
-    reuse <- maybe False (> now) . Map.lookup cacheKey <$> readTVarIO (checks events)
-    if reuse then pure (Right ()) else do
-      result <- verify (transport events) target sid key
-      case result of
-        Right () -> atomically $ modifyTVar' (checks events) $ \cache ->
-          let valid = Map.filter (> now) cache
-              bounded = if Map.size valid >= 128 then Map.deleteMin valid else valid
-          in Map.insert cacheKey (addUTCTime 300 now) bounded
-        Left _ -> pure ()
-      pure result
+    -- Serialize the one-shot claim across subscription IDs, before even
+    -- a cached renewal. Never hold the state lock across a network call.
+    captured <- case strictHost target of
+      Just host | eventType ident == Finished, KM.member "threadId" (arguments ident) ->
+        stateIO $ withMVar (state events) $ \_ -> captureOriginOnce (file events) host
+      _ -> pure False
+    if captured then pure (Left OriginDenied) else verifyUnlessCached target
+  where
+    verifyUnlessCached target = do
+      let cacheKey = (principal ident, destination ident, digestText (encode (encodedKey key)))
+      reuse <- maybe False (> now) . Map.lookup cacheKey <$> readTVarIO (checks events)
+      if reuse then pure (Right ()) else do
+        result <- verify (transport events) target sid key
+        case result of
+          Right () -> atomically $ modifyTVar' (checks events) $ \cache ->
+            let valid = Map.filter (> now) cache
+                bounded = if Map.size valid >= 128 then Map.deleteMin valid else valid
+            in Map.insert cacheKey (addUTCTime 300 now) bounded
+          Left _ -> pure ()
+        pure result
 
 remove :: Events -> Context -> Target -> IO (Either JsonRpcError ())
 remove events context (Target name args raw) = withTarget events context raw $ \url -> do

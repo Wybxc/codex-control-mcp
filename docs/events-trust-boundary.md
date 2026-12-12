@@ -31,6 +31,18 @@ Use `--private-events-state DIR` alone for Strict Public. The following example 
 * Strict Public keeps v1 `events.json`. Private Authorized writes v2 in the same layout with a distinct format marker, even with zero subscriptions. It can start from an empty directory or empty v1 store. A populated v1 store cannot be reinterpreted as private. Strict startup refuses v2. A mismatch leaves the file untouched. Switch modes with a fresh owner-only directory and new subscriptions.
 * Stop the old process before changing grants. Restarting with fewer origins atomically removes revoked subscriptions and keys before workers start. Restoring the grant requires resubscription. Owner-authorized unsubscribe remains idempotent and never dials. To pause, omit all Events flags and retain protected state. To revoke the last origin, unsubscribe before stopping or retire the state directory and start fresh. Restoring an old backup can reactivate subscriptions.
 
+## One-shot origin check
+
+First verify the running Bridge includes this change. The original 0.3.1.0 ignores this file. Use a quiet, single-owner Strict Public bridge and coordinate exactly one authorized test. In its existing private Events directory, the operator creates an empty file without overwriting any previous result.
+
+```sh
+(umask 077 && set -C && : > callback-origin.once)
+```
+
+For 90 seconds from the file's modification time, the first valid owner subscription or renewal for `codex.turn.finished` with a `threadId` consumes the file. The Bridge replaces it with a private JSON string containing only the normalized HTTPS origin and port 443, and returns `-32015` before cache reuse, DNS, challenge or subscription writes. Inspect the file locally. Remove it to cancel or clean up. No command, profile or process change is needed.
+
+Only that one request is intercepted. Other events, unfiltered requests, existing deliveries and subsequent requests (including automatic retries) follow normal policy. An unused expired file has no effect. Do not proceed if the filter or retry behavior is uncertain and every attempt must be prevented from dialing. The sample cannot establish platform identity or authorize a destination.
+
 ## Implementation and acceptance
 
 The URL parser retains the original spelling for subscription identity. The same normalized authority drives authorization, TLS and the strict DNS pin. Only an opaque `AuthorizedCallback` can enter verification or the injected `Post`. Authorization precedes the five-minute challenge cache and runs again on each delivery attempt. Both routes sign the exact JSON, check the original TLS name and challenge, reject redirects and limit curl to eight seconds and 4096 response bytes. A cancelled system lookup can finish in one of eight bounded slots without dialing. An uncertain event POST can be retried up to three total attempts with the same ID. Receivers should deduplicate.

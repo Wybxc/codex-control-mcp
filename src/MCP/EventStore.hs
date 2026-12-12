@@ -1,9 +1,10 @@
-module MCP.EventStore (withStore, writeStore, stateIO) where
+module MCP.EventStore (withStore, writeStore, stateIO, captureOriginOnce) where
 
 import Control.Exception (IOException, bracket, catch, mask_, onException, try)
 import Control.Monad (unless)
 import Data.Aeson
 import qualified Data.ByteString.Lazy as BL
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import PrivateSocket (ensurePrivate, privateDirectory)
 import System.Directory (removeFile, renameFile)
 import System.FilePath ((</>), takeDirectory)
@@ -37,6 +38,24 @@ withStore path empty use = do
             either (const (fail "Unable to decode event state file")) pure (eitherDecode bytes)
         ) $ \e -> if isDoesNotExistError e then pure empty else ioError e
     use statePath state
+
+-- The operator creates an empty, private file. Under the store's writer
+-- lock, atomically replace it with the origin alone. Never follow links.
+captureOriginOnce :: FilePath -> String -> IO Bool
+captureOriginOnce path host = do
+  let marker = takeDirectory path </> "callback-origin.once"
+  info <- catchIOError (Just <$> Files.getSymbolicLinkStatus marker) $ \err ->
+    if isDoesNotExistError err then pure Nothing else ioError err
+  case info of
+    Nothing -> pure False
+    Just st -> do
+      ensurePrivate "Callback diagnostic" Files.isRegularFile st
+      unless (Files.linkCount st == 1) (fail "Unsafe callback diagnostic")
+      age <- subtract (Files.modificationTimeHiRes st) <$> getPOSIXTime
+      if Files.fileSize st /= 0 || age >= 90 then pure False else do
+        unless (age >= 0) (fail "Invalid callback diagnostic time")
+        writeStore marker ("https://" ++ host ++ ":443") >>= either ioError pure
+        pure True
 
 writeStore :: ToJSON a => FilePath -> a -> IO (Either IOException ())
 writeStore path state = mask_ $ do

@@ -213,6 +213,8 @@ Both modes check the owner, verify the original TLS host and signed challenge, a
 
 Use a fresh owner-only state directory when changing modes. **Restarting with a shorter private list deletes removed destinations’ subscriptions and keys.** To pause or revoke all, stop Events by omitting both kinds of flags. Retire the old state before enabling a new policy. See [origin syntax, revocation and rollback](docs/events-trust-boundary.md) before switching. The ChatGPT instructions below assume Strict Public and a verified network path.
 
+For a separately approved test on a quiet Strict Public bridge, the operator can [capture one callback origin locally](docs/events-trust-boundary.md#one-shot-origin-check). The selected request is rejected before any challenge or renewal. The observation grants no access.
+
 Rescan the MCP server in your ChatGPT plugin and check that the Events section appears. In a Work chat on the web, in desktop Work with Cloud selected, or with a dot, ask to subscribe and specify what to do when an event arrives. For example:
 
 > Watch all conversations visible through this Codex bridge for `codex.turn.finished` and `codex.turn.needs_attention`. Tell me which conversation changed. Look up details only when needed, and leave approvals and task creation to me.

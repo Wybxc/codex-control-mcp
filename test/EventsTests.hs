@@ -2,7 +2,7 @@ module EventsTests (tests, withCatalog, subscribe, eventRuntime, testOwner) wher
 
 import qualified CodexEvents as Codex
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (cancel, replicateConcurrently_, withAsync, wait)
+import Control.Concurrent.Async (cancel, mapConcurrently, replicateConcurrently_, withAsync, wait)
 import Control.Concurrent.STM
 import Control.Exception (IOException, finally, try, uninterruptibleMask_)
 import Control.Monad (forM_, replicateM)
@@ -27,8 +27,9 @@ import qualified MCP.Runtime as MCP
 import qualified MCP.Webhook as Webhook
 import Network.Socket
 import SchemaDocument (loadDocuments)
-import System.Directory (createDirectory, listDirectory, removeDirectory)
+import System.Directory (createDirectory, createFileLink, doesFileExist, listDirectory, removeDirectory, removeFile, renameFile, setModificationTime)
 import System.FilePath ((</>))
+import System.IO (hClose, openBinaryTempFile)
 import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
@@ -49,6 +50,7 @@ tests = testGroup "events"
   , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
   , testCase "Standard Webhooks signature, callback and operator policy" webhook
   , testCase "private HTTPS origins are exact and share curl's authority" originPolicy
+  , testCase "one local origin sample rejects before verification and cached renewal" originOnce
   , testCase "private renewals, restoration and revocation honor only the active operator grant" privateLifecycle
   , testCase "cancelling a lookup does not wait for libc or release a busy slot" cancelLookup
   , testCase "restored deliveries, retries and refresh use the active egress policy" egressLifecycle
@@ -469,6 +471,59 @@ originPolicy = do
     Just target <- pure (allow raw)
     Callback.requestUrl target @?= actual
     Egress.connectionOptions (\_ -> fail "Private callback entered the public resolver") target >>= (@?= Right [])
+
+originOnce :: IO ()
+originOnce = withCatalog $ \dir catalog -> do
+  calls <- newTVarIO (0 :: Int)
+  let marker = dir </> "callback-origin.once"
+      store = dir </> "events.json"
+      arm = do
+        (tmp, handle) <- openBinaryTempFile dir "arm"
+        hClose handle
+        renameFile tmp marker
+      args = KM.singleton "threadId" (String "thread")
+      url = "HTTPS://One.TEST:443/private-path?value=query-canary"
+      post target sid wid keys raw = do
+        atomically (modifyTVar' calls (+1))
+        fakePost (\_ _ -> fail "Unexpected event") target sid wid keys raw
+  Events.withEvents dir testOwner Callback.StrictPublic post $ \active -> do
+    runtime <- eventRuntime active
+    let request who raw = MCP.dispatch runtime (MCP.Context MCP.Legacy who)
+          (subscriptionRequest Codex.Finished args raw)
+        code who raw = either (Just . errorCode) (const Nothing) <$> request who raw
+    arm
+    code testOwner url >>= (@?= Just (-32602)) -- no catalog yet
+    _ <- atomically (Codex.beginCapture (Events.capture active) catalog)
+    code (MCP.Owner "other") url >>= (@?= Just (-32600))
+    code testOwner "https://user@one.test/" >>= (@?= Just (-32602))
+    BS.readFile marker >>= (@?= "")
+    code testOwner url >>= (@?= Just (-32015))
+    readTVarIO calls >>= (@?= 0)
+    doesFileExist store >>= (@?= False)
+    BS.readFile marker >>= (@?= "\"https://one.test:443\"")
+    report <- Events.diagnostics active
+    assertBool "no callback data in diagnostics" $
+      not (any (flip T.isInfixOf report) ["one.test", "One.TEST", "private-path", "query-canary", "whsec_"])
+    subscribe runtime Codex.Finished args url
+    arm
+    subscribe runtime Codex.Finished KM.empty url -- unfiltered, cached
+    BS.readFile marker >>= (@?= "")
+    saved <- BS.readFile store
+    code testOwner url >>= (@?= Just (-32015))
+    BS.readFile store >>= (@?= saved)
+    readTVarIO calls >>= (@?= 1)
+    arm
+    setModificationTime marker . addUTCTime (-91) =<< getCurrentTime
+    subscribe runtime Codex.Finished args "https://two.test/"
+    BS.readFile marker >>= (@?= "")
+    removeFile marker
+    createFileLink store marker
+    code testOwner "https://three.test/" >>= (@?= Just (-32603))
+    readTVarIO calls >>= (@?= 2)
+    arm
+    results <- mapConcurrently (code testOwner) ["https://x.test/", "https://y.test/"]
+    length (filter (== Just (-32015)) results) @?= 1
+    readTVarIO calls >>= (@?= 3)
 
 privateLifecycle :: IO ()
 privateLifecycle = withCatalog $ \dir catalog -> do
