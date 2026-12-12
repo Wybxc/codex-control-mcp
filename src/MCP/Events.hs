@@ -26,6 +26,7 @@ import qualified Data.Text as T
 import Data.Time.Clock
 import GHC.Generics (Generic)
 import JsonRpc
+import MCP.Callback (CallbackUrl, callbackUrl, urlText)
 import MCP.EventStore
 import MCP.Runtime hiding (release)
 import MCP.Webhook
@@ -51,6 +52,11 @@ data Counters = Counters
   , busyReplaced :: !Int, failed :: !Int, reconcileDrops :: !Int
   }
 
+data DeliveryStage = Verification | Delivery deriving (Eq, Ord)
+
+data Diagnostic = UrlRejected | WebhookFailure !DeliveryStage !DeliveryError | PersistenceFailure
+  deriving (Eq, Ord)
+
 data Events = Events
   { file :: !FilePath, state :: !(MVar State), live :: !(TVar State)
   , gates :: !(MVar (Map.Map Text (Int, MVar ())))
@@ -61,20 +67,21 @@ data Events = Events
   , deferred :: !(TVar (Map.Map Text Queued)), rate :: !(TVar (Map.Map Text UTCTime))
   , counters :: !(TVar Counters), observed :: !(TVar (Set.Set EventType)), currentOwner :: !Owner
   , checks :: !(TVar (Map.Map (Text, Text, Text) UTCTime))
-  , transport :: !Post
+  , failures :: !(TVar (Map.Map Diagnostic Int)), transport :: !Post
   }
 
 withEvents :: FilePath -> Owner -> Post -> (Events -> IO a) -> IO a
 withEvents directory ownerId post use = withStore directory (State 1 Map.empty) $ \path restored -> do
   unless (format restored == 1 && Map.size (subscriptions restored) <= 64) $
-    fail "Unsupported event state format or limits"
+    fail "Events persistence: unsupported state format or limits"
   now <- getCurrentTime
   let initial = prune now ownerId restored
-  when (initial /= restored) (writeStore path initial >>= either throwIO pure)
+  when (initial /= restored) (stateIO (writeStore path initial >>= either throwIO pure))
   events <- Events path <$> newMVar initial <*> newTVarIO initial <*> newMVar Map.empty
     <*> newTVarIO Nothing <*> newTVarIO 0 <*> newTVarIO Set.empty <*> newTBQueueIO 256 <*> newTVarIO 0
     <*> newTVarIO [] <*> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty
-    <*> newTVarIO (Counters 0 0 0 0 0 0) <*> newTVarIO Set.empty <*> pure ownerId <*> newTVarIO Map.empty <*> pure post
+    <*> newTVarIO (Counters 0 0 0 0 0 0) <*> newTVarIO Set.empty <*> pure ownerId <*> newTVarIO Map.empty
+    <*> newTVarIO Map.empty <*> pure post
   withAsync (expireSubscriptions events) $ \expiry ->
     withAsync (replicateConcurrently_ 4 (deliveryWorker events)) $ \workers -> do
       link expiry
@@ -154,6 +161,9 @@ catalog events = maybe Map.empty snd <$> readTVar (current events)
 count :: Events -> (Counters -> Counters) -> STM ()
 count events = modifyTVar' (counters events)
 
+note :: Events -> Diagnostic -> STM ()
+note events problem = modifyTVar' (failures events) (Map.insertWith (+) problem 1)
+
 diagnostics :: Events -> IO Text
 diagnostics events = atomically $ do
   available <- catalog events
@@ -161,10 +171,11 @@ diagnostics events = atomically $ do
   definitions <- readTVar (upstream events)
   drops <- readTVar (losses events)
   stats <- readTVar (counters events)
+  issues <- readTVar (failures events)
   active <- subscriptions <$> readTVar (live events)
   let names = T.intercalate ", " . map eventName . Set.toAscList
       report label number = label <> ": " <> T.pack (show number)
-  pure $ T.intercalate "\n"
+  pure $ T.intercalate "\n" $
     ["Events declared by Codex: " <> names definitions, "Compatible: " <> names (Map.keysSet available)
     , "Observed: " <> names seenEvents
     , report "Subscriptions paused for schema availability" (Map.size (Map.filter (not . subscriptionSupported available) active))
@@ -172,10 +183,24 @@ diagnostics events = atomically $ do
     , report "Queued or pending event work discarded on connection change" (retired stats)
     , report "Expired event work" (expired stats), report "Progress rate limits" (limited stats)
     , report "Busy subscription pending replacements" (busyReplaced stats), report "Failed deliveries" (failed stats)
-    , report "Reconciliation capacity drops or truncated bootstrap pages" (reconcileDrops stats)]
+    , report "Reconciliation capacity drops or truncated bootstrap pages" (reconcileDrops stats)
+    ] <> map (\(problem, total) -> report (diagnosticLabel problem) total) (Map.toAscList issues)
+
+diagnosticLabel :: Diagnostic -> Text
+diagnosticLabel UrlRejected = "Callback URL policy rejections"
+diagnosticLabel PersistenceFailure = "Event persistence failures"
+diagnosticLabel (WebhookFailure stage problem) = phase <> " (" <> deliveryIssue problem <> ")"
+  where phase = case stage of
+          Verification -> "Callback verification failures"
+          Delivery -> "Event delivery attempts failed"
 
 modifyState :: Events -> (State -> (State, a)) -> IO a
-modifyState events change = do
+modifyState events change = stateIO (commitState events change `catch` \(err :: IOException) -> do
+  atomically (note events PersistenceFailure)
+  throwIO err)
+
+commitState :: Events -> (State -> (State, a)) -> IO a
+commitState events change = do
   (synced, result) <- modifyMVarMasked (state events) $ \old -> do
     let (new, result) = change old
     if old == new then pure (old, (Right (), result)) else do
@@ -208,7 +233,7 @@ feature events = Feature "events" KM.empty
   , Method "events/unsubscribe" Cancellable identityParams (remove events) (\_ () -> object [])
   ]
 
-data Target = Target !EventType !Object !CallbackUrl
+data Target = Target !EventType !Object !Text
 data Incoming = Incoming !Target !SigningKey !(Maybe Int)
 
 identityParams :: Object -> Parser Target
@@ -219,9 +244,7 @@ identityParams fields = do
   delivery <- fields .: "delivery"
   mode <- delivery .: "mode"
   unless (mode == ("webhook" :: Text)) (fail "Only webhook delivery is supported")
-  url <- delivery .: "url"
-  target <- maybe (fail "Invalid HTTPS callback URL") pure (callbackUrl url)
-  pure (Target name args target)
+  Target name args <$> delivery .: "url"
 
 subscriptionParams :: Object -> Parser Incoming
 subscriptionParams fields = do
@@ -237,8 +260,16 @@ subscriptionParams fields = do
 ownerText :: Owner -> Text
 ownerText (Owner value) = value
 
-makeIdentity :: Context -> Target -> Identity
-makeIdentity context (Target name args target) = Identity (ownerText (owner context)) (urlText target) name args
+makeIdentity :: Context -> EventType -> Object -> CallbackUrl -> Identity
+makeIdentity context name args target = Identity (ownerText (owner context)) (urlText target) name args
+
+withTarget :: Events -> Context -> Text -> (CallbackUrl -> IO (Either JsonRpcError a)) -> IO (Either JsonRpcError a)
+withTarget events context raw use
+  | owner context /= currentOwner events = pure (Left (rpcError (-32600) "Event owner is not authorized"))
+  | Just target <- callbackUrl raw = use target
+  | otherwise = do
+      atomically (note events UrlRejected)
+      pure (Left (invalidParams "Invalid method parameters"))
 
 identityKey :: Identity -> Text
 identityKey value = "sub_" <> digestText (encode (principal value, destination value, eventType value,
@@ -284,19 +315,22 @@ reduce (Episode flags callbacks episode) signal = case signal of
       (if Map.size prior >= 512 && Map.notMember key prior then Map.deleteMin prior else prior)
 
 add :: Events -> Context -> Incoming -> IO (Either JsonRpcError Value)
-add events context (Incoming target@(Target name args url) key ttl)
-  | owner context /= currentOwner events = pure (Left (rpcError (-32600) "Event owner is not authorized"))
-  | otherwise = withSubscription events sid $ do
+add events context (Incoming (Target name args raw) key ttl) = withTarget events context raw $ \url -> do
+  let ident = makeIdentity context name args url
+      sid = identityKey ident
+  withSubscription events sid $ do
       now <- getCurrentTime
-      before <- activeSubscription now
+      before <- activeSubscription sid now
       available <- atomically (catalog events)
       case resolveGrant available before of
         Nothing -> pure unavailable
         Just scope -> do
           verification <- verifyEndpoint events now ident sid url key
           case verification of
-            Left problem -> pure (Left (JsonRpcError (-32015) "Callback verification failed"
-              (Just (object ["reason" .= reason problem]))))
+            Left problem -> do
+              atomically (note events (WebhookFailure Verification problem))
+              pure (Left (JsonRpcError (-32015) "Callback verification failed"
+                (Just (object ["reason" .= callbackReason problem]))))
             Right () -> do
               verifiedAt <- getCurrentTime
               currentCapabilities <- atomically (catalog events)
@@ -317,10 +351,8 @@ add events context (Incoming target@(Target name args url) key ttl)
                     then (valid, Left (rpcError (-32603) "Subscription capacity reached"))
                     else (valid {subscriptions = next}, Right result)
   where
-    ident = makeIdentity context target
-    sid = identityKey ident
     unavailable = Left (invalidParams "The event or its filter is incompatible with the connected Codex catalog")
-    activeSubscription now = do
+    activeSubscription sid now = do
       entry <- Map.lookup sid . subscriptions <$> readTVarIO (live events)
       pure (entry >>= \sub -> sub <$ guard (expires sub > now))
     resolveGrant available before = do
@@ -329,10 +361,6 @@ add events context (Incoming target@(Target name args url) key ttl)
         Just sub -> subscriptionScope sub
         Nothing -> grant name supported args
       scope <$ guard (supports supported scope)
-    reason CallbackTimeout = String "timeout"
-    reason UnsafeDestination = String "invalid_url"
-    reason ConnectionFailed = String "connection_failed"
-    reason ChallengeFailed = String "challenge_failed"
 
 subscriptionScope :: Subscription -> Maybe Support
 subscriptionScope sub = granted sub <|> grant name (legacySupport name) (arguments settings)
@@ -360,11 +388,10 @@ verifyEndpoint events now ident sid url key = do
     pure result
 
 remove :: Events -> Context -> Target -> IO (Either JsonRpcError ())
-remove events context target
-  | owner context /= currentOwner events = pure (Left (rpcError (-32600) "Event owner is not authorized"))
-  | otherwise = withSubscription events sid $
-      modifyState events (\old -> (deleteSubscription sid old, Right ()))
-  where sid = identityKey (makeIdentity context target)
+remove events context (Target name args raw) = withTarget events context raw $ \url -> do
+  let sid = identityKey (makeIdentity context name args url)
+  withSubscription events sid $
+    modifyState events (\old -> (deleteSubscription sid old, Right ()))
 
 deleteSubscription :: Text -> State -> State
 deleteSubscription sid old = old {subscriptions = Map.delete sid (subscriptions old)}
@@ -482,26 +509,30 @@ attempt events queued@(Queued epoch observedAt occurred value) sid n = do
           sub <- Map.lookup sid (subscriptions snapshot)
           guard (expires sub > now && starts sub <= occurred && subscriptionSupported available sub
             && maybe False (`allows` value) (subscriptionScope sub))
-          let settings = identity sub
-          url <- callbackUrl (destination settings)
-          signing <- signingKey (secret sub)
-          let oldKey = do (encoded, untilTime) <- previous sub; guard (untilTime > now); signingKey encoded
-          pure (url, signing : maybe [] pure oldKey, settings)
+          pure sub
       case candidate of
         Nothing -> pure Skipped
-        Just (url, keys, settings) -> do
-          result <- transport events url sid ident keys body
-          case result of
-            Right (410, _) -> do
-              atomically $ modifyTVar' (checks events)
-                (Map.filterWithKey (\(who, target, _) _ -> who /= principal settings || target /= destination settings))
-              modifyState events (\old -> (deleteSubscription sid old, ()))
-              pure Failed
-            Right (status, _) | status >= 200 && status < 300 -> pure Sent
-                              | status == 408 || status == 429 || (status >= 500 && status < 600) -> pure Retry
-            Left CallbackTimeout -> pure Retry
-            Left ConnectionFailed -> pure Retry
-            _ -> pure Failed
+        Just sub -> case callbackUrl (destination (identity sub)) of
+          Nothing -> atomically (note events UrlRejected) >> pure Failed
+          Just url -> case signingKey (secret sub) of
+            Nothing -> pure Skipped
+            Just signing -> send sub now url signing
+    send sub now url signing = do
+      let settings = identity sub
+          oldKey = do (encoded, untilTime) <- previous sub; guard (untilTime > now); signingKey encoded
+      result <- transport events url sid ident (signing : maybe [] pure oldKey) body
+      case result of
+        Right (410, _) -> do
+          atomically $ modifyTVar' (checks events)
+            (Map.filterWithKey (\(who, target, _) _ -> who /= principal settings || target /= destination settings))
+          modifyState events (\old -> (deleteSubscription sid old, ()))
+          pure Failed
+        Right (status, _) | status >= 200 && status < 300 -> pure Sent
+                          | status == 408 || status == 429 || (status >= 500 && status < 600) -> pure Retry
+        Left problem -> do
+          atomically (note events (WebhookFailure Delivery problem))
+          pure $ if problem `elem` [CallbackTimeout, ConnectionFailed, DnsLookupFailed, TlsFailed] then Retry else Failed
+        _ -> pure Failed
 
 maxEventAge :: NominalDiffTime
 maxEventAge = 45

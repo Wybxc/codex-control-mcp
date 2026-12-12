@@ -12,7 +12,7 @@ import qualified Bridge
 import Daemon (Discovery, experimental)
 import qualified Documentation as Docs
 import qualified MCP.Events as Events
-import MCP.Webhook (checkCurl, curlPost)
+import MCP.Egress (loadWebhookPost)
 import qualified MCP.Http as Http
 import qualified MCP.Stdio as Stdio
 import MCP.Runtime
@@ -42,7 +42,9 @@ serveHttpWithEvents settings duration eventDirectory http = runHttp http $ \prin
 withRuntime :: Discovery -> Duration -> Maybe FilePath -> Owner -> (Runtime -> IO ()) -> IO ()
 withRuntime settings duration eventDirectory principal run = case eventDirectory of
   Nothing -> start Nothing
-  Just path -> checkCurl >> Events.withEvents path principal curlPost (start . Just)
+  Just path -> do
+    post <- loadWebhookPost
+    Events.withEvents path principal post (start . Just)
   where
     start events = do
       signal <- newChanges

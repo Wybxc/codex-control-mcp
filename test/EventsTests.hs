@@ -18,6 +18,8 @@ import Data.Time.Clock (UTCTime, addUTCTime, getCurrentTime)
 import Data.Time.Clock.POSIX (utcTimeToPOSIXSeconds)
 import qualified Rpc
 import JsonRpc
+import qualified MCP.Callback as Callback
+import qualified MCP.Egress as Egress
 import qualified MCP.Events as Events
 import qualified MCP.Runtime as MCP
 import qualified MCP.Webhook as Webhook
@@ -41,7 +43,8 @@ tests = testGroup "events"
   , testCase "reconciled completions deliver occurrence time without waking later subscriptions" historyTiming
   , testCase "observation dedup reclaims expired and oldest timestamps" dedupPressure
   , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
-  , testCase "Standard Webhooks signature and callback address policy" webhook
+  , testCase "Standard Webhooks signature, callback and operator policy" webhook
+  , testCase "restored deliveries, retries and refresh use the active egress policy" egressLifecycle
   ]
 
 fifo :: IO ()
@@ -233,7 +236,7 @@ fakePost :: (Text -> Object -> IO ()) -> Webhook.Post
 fakePost receive target _ _ _ bytes = case decodeStrict' bytes :: Maybe Object of
   Just body | Just challenge <- KM.lookup "challenge" body ->
     pure (Right (200, BL.toStrict (encode (object ["challenge" .= challenge]))))
-  Just body -> receive (Webhook.urlText target) body >> pure (Right (200, ""))
+  Just body -> receive (Callback.urlText target) body >> pure (Right (200, ""))
   _ -> pure (Left Webhook.ConnectionFailed)
 
 sendSignals :: Codex.Ingress -> [Codex.Signal] -> IO ()
@@ -399,17 +402,78 @@ partialCatalog = withCatalog $ \dir catalog -> do
 webhook :: IO ()
 webhook = do
   let key = fromMaybe (error "invalid fixed key") (Webhook.signingKey "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX")
-      url = fromMaybe (error "invalid fixed URL") (Webhook.callbackUrl "https://callback.example.com/v1")
-      iphone = SockAddrInet6 443 0 (tupleToHostAddress6 (0,0,0,0,0,0xffff,0x7f00,1)) 0
+      url = fromMaybe (error "invalid fixed URL") (Callback.callbackUrl "https://callback.example.com/v1")
+      v4 = SockAddrInet 443 . tupleToHostAddress
+      v6 address = SockAddrInet6 443 0 (tupleToHostAddress6 address) 0
+      public = v4 (1,1,1,1)
+      dnsRejection = either Just (const Nothing) . Callback.validateAddresses
   Webhook.signature key "evt_test" 1730000000 "{\"data\":42}" @?=
     "v1,C3IwD1cAD9K36y9lG7hcqrzBPHI7wnbboGzdTflvjNA="
-  forM_ [(0,0,0,0), (127,0,0,1), (10,0,0,1), (169,254,169,254), (100,100,100,200), (192,168,1,1)] $ \address ->
-    Webhook.publicAddress (SockAddrInet 443 (tupleToHostAddress address)) @?= False
-  Webhook.publicAddress iphone @?= False
-  Webhook.publicAddress (SockAddrInet 443 (tupleToHostAddress (8,8,8,8))) @?= True
+  dnsRejection [] @?= Just Callback.DnsEmpty
+  forM_ [(0,0,0,0), (127,0,0,1), (10,0,0,1), (169,254,169,254), (100,100,100,200), (192,168,1,1), (198,18,0,1)] $ \address ->
+    dnsRejection [public, v4 address] @?= Just Callback.DnsNonPublicIPv4
+  forM_ [(0,0,0,0,0,0,0,1), (0,0,0,0,0,0xffff,0x7f00,1), (0x2001,0xdb8,0,0,0,0,0,1)] $ \address ->
+    dnsRejection [public, v6 address] @?= Just Callback.DnsNonPublicIPv6
+  dnsRejection [public, v6 (0x2606,0x4700,0,0,0,0,0,0x1111)] @?= Nothing
   forM_ ["http://example.com/", "https://example.com@localhost/", "https://127.0.0.1/", "https://example.com:444/",
-         "https://[::1]/", "https://example.com/#fragment", "https://example.com/\nurl = bad"] $ \bad ->
-    fmap Webhook.urlText (Webhook.callbackUrl bad) @?= Nothing
+         "https://[::1]/", "https://0x7f.0x1/", "https://example.com/#fragment", "https://example.com/\nurl = bad"] $ \bad ->
+    fmap Callback.urlText (Callback.callbackUrl bad) @?= Nothing
+  let validEgress = either (const False) (const True) . Egress.parseEgress
+  forM_ [Nothing, Just "http://127.0.0.1:1080", Just "http://[::1]:65535"] $ \config ->
+    assertBool "Expected valid egress" (validEgress config)
+  forM_ ["", "http://localhost:1080", "socks5://127.0.0.1:1080", "http://10.0.0.1:80", "http://127.0.0.1:65536",
+         "http://127.0.0.1:0", "http://127.0.0.1:80/path", "http://user@127.0.0.1:80"] $ \config ->
+    assertBool "Expected egress rejection" (not (validEgress (Just config)))
   Webhook.verify (\_ _ _ _ _ -> pure (Right (200, "{\"challenge\":\"wrong\"}"))) url "sub-test" key
     >>= (@?= Left Webhook.ChallengeFailed)
   BS.length (Webhook.signature key "new" 1730000000 "") @?= 47
+
+egressLifecycle :: IO ()
+egressLifecycle = withCatalog $ \dir catalog -> do
+  lookups <- newTQueueIO
+  answers <- newTQueueIO
+  calls <- newTVarIO (0 :: Int)
+  strict <- either fail pure (Egress.parseEgress Nothing)
+  let prime target sid wid keys raw = do
+        atomically (modifyTVar' calls (+ 1))
+        fakePost (\_ _ -> pure ()) target sid wid keys raw
+      owner = MCP.Context MCP.Legacy testOwner
+      other = MCP.Context MCP.Legacy (MCP.Owner "untrusted-owner")
+      url = "https://callback.test/path?redacted-fixture"
+      local = SockAddrInet 443 (tupleToHostAddress (127,0,0,1))
+      resolver host = do
+        atomically (writeTQueue lookups host)
+        answer <- atomically (readTQueue answers)
+        maybe (fail "fixture DNS error") pure answer
+      add runtime context raw = MCP.dispatch runtime context (JsonRpcRequest (RequestIdNumber 1) "events/subscribe"
+        (Just (object ["name" .= Codex.Finished, "delivery" .= object
+          ["mode" .= String "webhook", "url" .= String raw, "secret" .= String "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"]])))
+      code reply = either (Just . errorCode) (const Nothing) reply
+      lookupWithin = timeout 3000000 (atomically (readTQueue lookups))
+  Events.withEvents dir testOwner prime $ \events -> do
+    _ <- atomically (Codex.beginCapture (Events.capture events) catalog)
+    runtime <- eventRuntime events
+    code <$> add runtime other url >>= (@?= Just (-32600))
+    code <$> add runtime owner "https://127.0.0.1/" >>= (@?= Just (-32602))
+    readTVarIO calls >>= (@?= 0)
+    assertBool "fixture subscription created" . isRightResult =<< add runtime owner url
+  atomically $ mapM_ (writeTQueue answers) [Nothing, Just [local], Just []]
+  Events.withEvents dir testOwner (Egress.curlPostWith resolver Nothing strict) $ \events -> do
+    (sink, _) <- atomically (Codex.beginCapture (Events.capture events) catalog)
+    runtime <- eventRuntime events
+    now <- getCurrentTime
+    atomically (sink now now (Codex.Turn "thread-1" "turn-after-restart" "completed"))
+    replicateM 2 lookupWithin >>= (@?= replicate 2 (Just "callback.test"))
+    timeout 400000 (atomically (readTQueue lookups)) >>= (@?= Nothing)
+    reply <- add runtime owner url
+    code reply @?= Just (-32015)
+    either errorData (const Nothing) reply @?= Just (object ["reason" .= String "invalid_url"])
+    lookupWithin >>= (@?= Just "callback.test")
+    report <- Events.diagnostics events
+    forM_ ["Event delivery attempts failed (DNS lookup failed)", "Event delivery attempts failed (DNS included non-public IPv4)",
+          "Callback verification failures (DNS returned no addresses)"] $ \label ->
+      assertBool "Expected a categorized failure" (label `T.isInfixOf` report)
+    assertBool "Diagnostic excludes callback details" (not ("callback.test" `T.isInfixOf` report))
+  where
+    isRightResult (Right _) = True
+    isRightResult _ = False

@@ -22,25 +22,31 @@ import JsonRpc
 import Rpc
 import Schema
 import SchemaDocument
+import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
 import System.IO (hFlush)
 import System.Process (StdStream (CreatePipe), proc, readProcessWithExitCode,
-                       std_err, std_in, std_out, withCreateProcess)
+                       env, std_err, std_in, std_out, withCreateProcess, waitForProcess)
 import System.Timeout (timeout)
 import Test.Tasty hiding (after)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 import qualified Test.Tasty.QuickCheck as QC
 import qualified TurnControl as TurnControl
 import qualified TurnObserver as Turn
+import qualified WebhookEgressTests
 
 main :: IO ()
-main = defaultMain $ testGroup "bridge"
+main = WebhookEgressTests.fixtureTest >>= \loopback -> defaultMain (testGroup "bridge" (tests ++ loopback))
+
+tests :: [TestTree]
+tests =
   [ EventsTests.tests
   , testCase "legacy CLI permission options are rejected" testLegacyOptions
   , testGroup "MCP documentation"
       [ testCase "starting, offline, and empty catalogs have honest help" testHelpStates
       , testCase "exact batch help shares links and reports compatibility" testHelpBatch
       , localTest "stdio initialize, discovery, and help work without a daemon" testMcpDocumentation
+      , localTest "invalid webhook egress fails closed at Events startup" testInvalidWebhookEgress
       ]
   , testGroup "schema and codec"
       [ testCase "closed local, cross-file and mutually recursive references" testReferences
@@ -223,6 +229,19 @@ testMcpDocumentation = withCreateProcess fixture $ \childIn childOut _ _ -> case
   where
     fixture = (proc "codex-mcp" ["serve", "stdio", "--codex", "/dev/null/codex"])
       {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
+
+testInvalidWebhookEgress :: IO ()
+testInvalidWebhookEgress = do
+  parent <- getEnvironment
+  let key = "CODEX_MCP_WEBHOOK_CONNECT_PROXY"
+      child = (proc "codex-mcp" ["serve", "stdio", "--codex", "/dev/null/codex", "--private-events-state", "/dev/null"])
+        { env = Just ((key, "sensitive-fixture-value") : filter ((/= key) . fst) parent), std_err = CreatePipe }
+  withCreateProcess child $ \_ _ err process -> do
+    errors <- maybe (fail "Expected child stderr") BS.hGetContents err
+    status <- waitForProcess process
+    assertBool "invalid egress exits unsuccessfully" (status /= ExitSuccess)
+    assertBool "invalid egress is diagnosed without its contents" (
+      "CODEX_MCP_WEBHOOK_CONNECT_PROXY requires" `BS.isInfixOf` errors && not ("sensitive-fixture-value" `BS.isInfixOf` errors))
 
 testReferences :: IO ()
 testReferences = do

@@ -1,6 +1,6 @@
-module MCP.EventStore (withStore, writeStore) where
+module MCP.EventStore (withStore, writeStore, stateIO) where
 
-import Control.Exception (IOException, bracket, mask_, onException, try)
+import Control.Exception (IOException, bracket, catch, mask_, onException, try)
 import Control.Monad (unless)
 import Data.Aeson
 import qualified Data.ByteString.Lazy as BL
@@ -16,24 +16,31 @@ import System.Posix.Unistd (fileSynchronise)
 import System.Posix.User (getEffectiveUserID)
 
 withStore :: FromJSON a => FilePath -> a -> (FilePath -> a -> IO b) -> IO b
+-- Filesystem exceptions can carry paths or other implementation details.
+stateIO :: IO a -> IO a
+stateIO action = action `catch` \(_ :: IOException) -> fail "Events persistence failed"
+
 withStore path empty use = do
-  directory <- canonicalizePath path
-  Files.getFileStatus directory >>= ensurePrivate "Event state directory" Files.isDirectory
-  owner <- getEffectiveUserID
-  checkAncestors owner (takeDirectory directory)
+  directory <- stateIO $ do
+    directory <- canonicalizePath path
+    Files.getFileStatus directory >>= ensurePrivate "Event state directory" Files.isDirectory
+    owner <- getEffectiveUserID
+    checkAncestors owner (takeDirectory directory)
+    pure directory
   let lockPath = directory </> "events.lock"
       statePath = directory </> "events.json"
-  bracket (openFd lockPath ReadWrite defaultFileFlags {creat = Just 0o600, nofollow = True}) closeFd $ \fd -> do
-    Files.getFdStatus fd >>= ensurePrivate "Event state lock" Files.isRegularFile
-    setLock fd (WriteLock, AbsoluteSeek, 0, 0)
-    state <- catchIOError
-      (do
-          info <- Files.getSymbolicLinkStatus statePath
-          ensurePrivate "Event state" Files.isRegularFile info
-          unless (Files.fileSize info <= 8388608) (fail "Events state exceeds the storage limit")
-          bytes <- BL.readFile statePath
-          either (const (fail "Unable to decode event state file")) pure (eitherDecode bytes)
-      ) $ \e -> if isDoesNotExistError e then pure empty else ioError e
+  bracket (stateIO (openFd lockPath ReadWrite defaultFileFlags {creat = Just 0o600, nofollow = True})) (stateIO . closeFd) $ \fd -> do
+    state <- stateIO $ do
+      Files.getFdStatus fd >>= ensurePrivate "Event state lock" Files.isRegularFile
+      setLock fd (WriteLock, AbsoluteSeek, 0, 0)
+      catchIOError
+        (do
+            info <- Files.getSymbolicLinkStatus statePath
+            ensurePrivate "Event state" Files.isRegularFile info
+            unless (Files.fileSize info <= 8388608) (fail "Events state exceeds the storage limit")
+            bytes <- BL.readFile statePath
+            either (const (fail "Unable to decode event state file")) pure (eitherDecode bytes)
+        ) $ \e -> if isDoesNotExistError e then pure empty else ioError e
     use statePath state
 
 writeStore :: ToJSON a => FilePath -> a -> IO (Either IOException ())
