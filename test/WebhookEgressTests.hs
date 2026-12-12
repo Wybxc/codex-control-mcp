@@ -3,13 +3,13 @@ module WebhookEgressTests (fixtureTest) where
 import qualified CodexEvents as Codex
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (cancel, link, withAsync)
-import Control.Concurrent.STM (atomically)
-import Control.Exception (IOException, try)
+import Control.Concurrent.STM
+import Control.Exception (IOException, finally, try)
 import Control.Monad (forM_)
 import qualified Data.Aeson.KeyMap as KM
 import Data.Char (toLower)
-import Data.List (isPrefixOf)
-import Data.List.NonEmpty (NonEmpty ((:|)))
+import Data.List (isInfixOf, isPrefixOf)
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Time.Clock (getCurrentTime)
 import qualified EventsTests as Events
@@ -28,7 +28,7 @@ import System.IO.Temp (withTempDirectory)
 import System.Process
 import System.Timeout (timeout)
 import Test.Tasty (TestTree)
-import Test.Tasty.HUnit (assertBool, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 fixtureTest :: IO [TestTree]
 fixtureTest = do
@@ -51,25 +51,38 @@ runFixture dir = do
     port4 <- getLineWithin
     port6 <- getLineWithin
     refusedPort <- getLineWithin
+    dials <- newTQueueIO
+    replies <- newTQueueIO
+    lookupStarted <- newEmptyTMVarIO
+    lookupStopped <- newEmptyTMVarIO
     let v4 = SockAddrInet (read port4) (tupleToHostAddress (127,0,0,1))
         v6 = SockAddrInet6 (read port6) 0 (tupleToHostAddress6 (0,0,0,0,0,0,0,1)) 0
         refusedV6 = SockAddrInet6 (read refusedPort) 0 (tupleToHostAddress6 (0,0,0,0,0,0,0,1)) 0
         fake = SockAddrInet 443 (tupleToHostAddress (198,18,0,1))
-        public = SockAddrInet 443 (tupleToHostAddress (1,1,1,1))
+        public4 = SockAddrInet 443 (tupleToHostAddress (1,1,1,1))
+        public6 n = SockAddrInet6 443 0 (tupleToHostAddress6 (0x2606,0x4700,0,0,0,0,0,n)) 0
+        first6 = public6 1
+        next6 = public6 2
         ca = Just (dir </> "ca.pem")
         socketPath = dir </> "p.sock"
-        rejectWith addrs host = do
-          result <- resolvePublic (const (pure addrs)) host
-          case result of
-            Left err -> pure (Left err)
-            Right _ -> fail "Refused to dial a non-fixture address"
+        -- Translate only the approved candidate passed to connect. Never
+        -- allow even a failed test to dial a non-fixture Internet address.
+        fixtureDial approved = do
+          let chosen = publicSocketAddress approved
+          atomically (writeTQueue dials chosen)
+          maybe (assertFailure "Unexpected dial candidate") pure
+            (lookup chosen [(public4, v4), (first6, refusedV6), (next6, v6)])
+        expectDials expected = atomically (flushTQueue dials) >>= (@?= expected)
         resolve host = case host of
-          "v6.test" -> pure (Right (v6 :| []))
-          "callback.test" -> pure (Right (refusedV6 :| [v4, v6]))
-          "wrong.test" -> pure (Right (v4 :| []))
-          "empty.test" -> rejectWith [] host
-          "mixed.test" -> rejectWith [public, fake] host
-          _ -> pure (Left DnsLookupFailed)
+          "v6.test" -> pure [next6]
+          "callback.test" -> fromMaybe [first6, next6, public4] <$> atomically (tryReadTQueue replies)
+          "wrong.test" -> pure [public4]
+          "empty.test" -> pure []
+          "mixed.test" -> pure [public4, fake]
+          "slow.test" -> do
+            atomically (putTMVar lookupStarted ())
+            atomically retry `finally` atomically (putTMVar lookupStopped ())
+          _ -> fail "fixture DNS error"
         want4 host = expectLine ("destination 127.0.0.1 " ++ port4) >> expectLine ("SNI " ++ host)
         loadReady = do
           loaded <- try (loadEgress (Just socketPath))
@@ -77,11 +90,11 @@ runFixture dir = do
             Right egress -> pure egress
             Left (_ :: IOException) -> threadDelay 20000 >> loadReady
     key <- maybe (fail "Expected fixture key") pure (signingKey "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX")
-    let localDNS = const (pure [fake])
+    let localDNS _ = assertFailure "Trusted route used the Bridge resolver"
         verifyAt post url = getTarget url >>= \target -> verify post target "sub-test" key
     strict <- loadEgress Nothing
-    verifyAt (curlPostWith localDNS ca strict) "https://callback.test/verify" >>= (@?= Left (DnsRejected DnsNonPublicIPv4))
-    withAsync (runEgressWith resolve id socketPath) $ \server -> do
+    verifyAt (curlPostWith (const (pure [fake])) ca strict) "https://callback.test/verify" >>= (@?= Left (DnsRejected DnsNonPublicIPv4))
+    withAsync (runEgressWith resolve fixtureDial socketPath) $ \server -> do
       link server
       egress <- timeout 3000000 loadReady >>= maybe (fail "Egress did not start") pure
       binary <- findExecutable "codex-mcp" >>= maybe (fail "Expected test executable") pure
@@ -93,28 +106,46 @@ runFixture dir = do
         Right _ -> fail "Expected symlinked egress socket to be rejected"
       let startBridge = (proc binary ["serve", "stdio", "--codex", "/dev/null/codex", "--private-events-state", dir,
             "--trusted-webhook-egress-socket", socketPath]) {env = Just []}
-      (cliStatus, _, cliError) <- readCreateProcessWithExitCode startBridge ""
-      assertBool ("Explicit egress startup failed: " ++ cliError) (cliStatus == ExitSuccess)
+          hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\","
+            ++ "\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n"
+      (cliStatus, response, _) <- readCreateProcessWithExitCode startBridge hello
+      assertBool "Events enabled with explicit egress under env -i" (cliStatus == ExitSuccess && "\"events\":{}" `isInfixOf` response)
       let post = curlPostWith localDNS ca egress
           sendAt url = getTarget url >>= \target -> post target "sub-test" "evt-test" [key] "{}"
       verifyAt post "https://callback.test:443/verify" >>= (@?= Right ())
       want4 "callback.test"
+      expectDials [first6, public4]
       verifyAt post "https://v6.test/verify" >>= (@?= Right ())
       expectLine ("destination ::1 " ++ port6)
       expectLine "SNI v6.test"
+      expectDials [next6]
       forM_ ["https://empty.test/verify", "https://mixed.test/verify", "https://lookup-failure.test/verify"] $ \url ->
         verifyAt post url >>= (@?= Left TrustedEgressFailed)
+      withAsync (verifyAt post "https://slow.test/verify") $ \pending -> do
+        timeout 3000000 (atomically (takeTMVar lookupStarted)) >>= (@?= Just ())
+        cancel pending
+        timeout 1000000 (atomically (takeTMVar lookupStopped)) >>= (@?= Just ())
+      expectDials []
       quiet
+      target <- getTarget "https://callback.test/verify"
+      post target "bad\nheader" "evt-fixture" [key] "{}" >>= (@?= Left ConnectionFailed)
+      expectDials []
       verifyAt post "https://wrong.test/verify" >>= (@?= Left TlsFailed)
       want4 "wrong.test"
       verifyAt (curlPostWith localDNS Nothing egress) "https://callback.test/verify" >>= (@?= Left TlsFailed)
       want4 "callback.test"
       sendAt "https://callback.test/redirect" >>= (@?= Left RedirectRejected)
       want4 "callback.test"
+      expectDials [public4, first6, public4, first6, public4]
       quiet
       large <- sendAt "https://callback.test/large"
       assertBool "oversized response body is discarded" (large `elem` [Left ResponseTooLarge, Right (200, "")])
       want4 "callback.test"
+      verifyAt post "https://callback.test/oversized-echo" >>= (@?= Left ChallengeFailed)
+      want4 "callback.test"
+      sendAt "https://callback.test/gone" >>= (@?= Right (410, ""))
+      want4 "callback.test"
+      expectDials (concat (replicate 3 [first6, public4]))
       withAsync (sendAt "https://callback.test/stall") $ \attempt -> do
         want4 "callback.test"
         expectLine "waiting"
@@ -123,31 +154,41 @@ runFixture dir = do
       want4 "callback.test"
       expectLine "waiting"
       expectLine "closed"
+      expectDials (concat (replicate 2 [first6, public4]))
       Events.withCatalog $ \state catalog -> do
         Runtime.withEvents state Events.testOwner post $ \events -> do
           _ <- atomically (Codex.beginCapture (Runtime.capture events) catalog)
           runtime <- Events.eventRuntime events
           Events.subscribe runtime Codex.Finished KM.empty "https://callback.test/event"
           want4 "callback.test"
+          expectDials [first6, public4]
         Runtime.withEvents state Events.testOwner post $ \events -> do
           (emit, _) <- atomically (Codex.beginCapture (Runtime.capture events) catalog)
+          -- The first POST loses its reply. A fresh lookup on retry returns
+          -- only IPv6. The tunnel must not replay onto the unused candidate.
+          atomically (mapM_ (writeTQueue replies) [[public4, next6], [next6]])
           now <- getCurrentTime
           atomically (emit now now (Codex.Turn "thread" "t1" "completed"))
           want4 "callback.test"
           event <- getLineWithin
           assertBool "the TLS origin received a signed event" ("event evt_" `isPrefixOf` event)
-          want4 "callback.test"
+          expectLine ("destination ::1 " ++ port6)
+          expectLine "SNI callback.test"
           expectLine event
-          quiet
+          expectDials [public4, next6]
+          hWaitForInput logHandle 700 >>= (@?= False)
+          atomically (writeTQueue replies [public4, fake])
+          verifyAt post "https://callback.test/verify" >>= (@?= Left TrustedEgressFailed)
+          expectDials []
       cancel server
       verifyAt post "https://callback.test/verify" >>= (@?= Left TrustedEgressFailed)
       quiet
     -- Calibrate the direct curl pin separately with loopback in place of the
     -- public answers. The production policy rejects these loopback addresses.
-    readProcessWithExitCode "/usr/bin/curl"
+    readCreateProcessWithExitCode ((proc "/usr/bin/curl"
       ["--disable", "--silent", "--proxy", "", "--noproxy", "*", "--cacert", dir </> "ca.pem"
       ,"--resolve", "CALLBACK.test:" ++ port4 ++ ":[::1],127.0.0.1", "--max-time", "4"
-      ,"https://CALLBACK.test:" ++ port4 ++ "/pin"] "" >>= (@?= (ExitSuccess, "pinned", ""))
+      ,"https://CALLBACK.test:" ++ port4 ++ "/pin"]) {env = Just []}) "" >>= (@?= (ExitSuccess, "pinned", ""))
     expectLine ("destination 127.0.0.1 " ++ port4)
     map toLower <$> getLineWithin >>= (@?= "sni callback.test")
   where

@@ -1,7 +1,7 @@
 module MCP.TrustedEgress (runWebhookEgress, runEgressWith) where
 
 import Control.Concurrent (myThreadId, throwTo)
-import Control.Concurrent.Async (race_, replicateConcurrently_)
+import Control.Concurrent.Async (race, race_, replicateConcurrently_)
 import Control.Exception (AsyncException (UserInterrupt), IOException, bracket, catch, try)
 import Control.Monad (forever, guard, unless, void)
 import qualified Data.ByteString as BS
@@ -11,9 +11,9 @@ import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8')
 import Data.Word (Word8)
 import GHC.Clock (getMonotonicTimeNSec)
-import MCP.Callback (callbackHost, callbackUrl, publicSocketAddress)
+import MCP.Callback (PublicAddress, callbackHost, callbackUrl, publicSocketAddress)
 import MCP.Egress (checkedSocketPath, resolvePublic, systemResolver)
-import MCP.Webhook (DeliveryError, deliveryIssue)
+import MCP.Webhook (deliveryIssue)
 import McpHttp (withPrivateSocket)
 import Network.Socket
 import Network.Socket.ByteString (recv, sendAll)
@@ -29,13 +29,13 @@ runWebhookEgress path = do
   mainThread <- myThreadId
   bracket (installHandler sigTERM (CatchOnce (throwTo mainThread UserInterrupt)) Nothing)
     (\handler -> void (installHandler sigTERM handler Nothing)) $ \_ ->
-      runEgressWith (resolvePublic systemResolver) publicSocketAddress path `catch` \(_ :: IOException) ->
+      runEgressWith systemResolver (pure . publicSocketAddress) path `catch` \(_ :: IOException) ->
         fail "Webhook egress could not serve its private Unix socket"
 
--- The internal fixture supplies test-only loopback destinations. In production
--- the candidate type is PublicAddress, produced by checking the entire set.
-runEgressWith :: (String -> IO (Either DeliveryError (NonEmpty address))) -> (address -> SockAddr) -> FilePath -> IO ()
-runEgressWith lookupHost targetAddress path = do
+-- The internal fixture can substitute a loopback socket at the final dial.
+-- Both paths validate the complete answer before considering any candidate.
+runEgressWith :: (String -> IO [SockAddr]) -> (PublicAddress -> IO SockAddr) -> FilePath -> IO ()
+runEgressWith resolve dialAddress path = do
   socketPath <- checkedSocketPath path False
   withPrivateSocket socketPath $ \listener ->
     replicateConcurrently_ 8 $ forever $
@@ -46,12 +46,15 @@ runEgressWith lookupHost targetAddress path = do
       host <- timeout 2000000 (requestedHost peer)
       case host of
         Just (Just name) -> do
-          result <- timeout 1400000 (lookupHost name)
+          -- A SOCKS client waits for CONNECT success before starting TLS.
+          -- Stop an outstanding lookup if the client cancels in the meantime.
+          result <- race (recv peer 1) (timeout 1400000 (resolvePublic resolve name))
           case result of
-            Nothing -> reject peer "DNS lookup timed out"
-            Just (Left problem) -> reject peer (deliveryIssue problem)
-            Just (Right addresses) -> do
-              connected <- tryAddresses (fmap targetAddress addresses) $ \upstream -> do
+            Left _ -> pure ()
+            Right Nothing -> reject peer "DNS lookup timed out"
+            Right (Just (Left problem)) -> reject peer (deliveryIssue problem)
+            Right (Just (Right addresses)) -> do
+              connected <- tryAddresses dialAddress addresses $ \upstream -> do
                 reply peer 0
                 race_ (copyBytes peer upstream) (copyBytes upstream peer)
               unless connected (reject peer "no checked address connected")
@@ -107,8 +110,8 @@ copyBytes source sink = do
 
 -- Interleave families so an unusable IPv6 route cannot consume the whole
 -- connection budget. Only TCP failures can advance to another candidate.
-tryAddresses :: NonEmpty SockAddr -> (Socket -> IO ()) -> IO Bool
-tryAddresses (first :| rest) use = do
+tryAddresses :: (PublicAddress -> IO SockAddr) -> NonEmpty PublicAddress -> (Socket -> IO ()) -> IO Bool
+tryAddresses dialAddress (first :| rest) use = do
   started <- getMonotonicTimeNSec
   tryNext (started + 2800000000) (first : interleave other same)
   where
@@ -116,23 +119,29 @@ tryAddresses (first :| rest) use = do
     interleave [] tailAddresses = tailAddresses
     interleave (address : more) next = address : interleave next more
     tryNext _ [] = pure False
-    tryNext deadline (address : more) = do
+    tryNext deadline (candidate : more) = do
       now <- getMonotonicTimeNSec
       if now >= deadline then pure False else do
         let remaining = fromIntegral ((deadline - now) `div` 1000)
-        connected <- bracket (try (socket (family address) Stream defaultProtocol)) (either ignoreClose close) $ \opened ->
+        connected <- bracket (try (socket (family candidate) Stream defaultProtocol)) (mapM_ close) $ \opened ->
           case opened of
             Left (_ :: IOException) -> pure False
             Right upstream -> do
-              tried <- try $ timeout (min 950000 remaining) $ do
-                connect upstream address
-                -- The OS socket reports the same peer we asked it to dial.
-                (== address) <$> getPeerName upstream
+              address <- dialAddress candidate
+              tried <- try (timeout (min 950000 remaining) (connect upstream address))
               case tried of
-                Right (Just True) -> use upstream >> pure True
                 Left (_ :: IOException) -> pure False
-                Right _ -> pure False
+                Right Nothing -> pure False
+                Right (Just ()) -> do
+                  -- Once connected, a peer mismatch or relay error aborts
+                  -- this tunnel. Never retry the request on another address.
+                  peer <- getPeerName upstream
+                  unless (peer == address) $ do
+                    Text.hPutStrLn stderr "webhook-egress: connected peer mismatch"
+                    fail "Unexpected socket peer"
+                  use upstream
+                  pure True
         if connected then pure True else tryNext deadline more
-    ignoreClose (_ :: IOException) = pure ()
-    family SockAddrInet6 {} = AF_INET6
-    family _ = AF_INET
+    family candidate = case publicSocketAddress candidate of
+      SockAddrInet6 {} -> AF_INET6
+      _ -> AF_INET

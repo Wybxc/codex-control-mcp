@@ -4,11 +4,13 @@ import qualified CodexEvents as Codex
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (withAsync, wait)
 import Control.Concurrent.STM
+import Control.Exception (IOException, try)
 import Control.Monad (forM_, replicateM)
 import Data.Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BL
+import Data.Foldable (toList)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -25,7 +27,9 @@ import qualified MCP.Runtime as MCP
 import qualified MCP.Webhook as Webhook
 import Network.Socket
 import SchemaDocument (loadDocuments)
+import System.Directory (createDirectory, listDirectory, removeDirectory)
 import System.FilePath ((</>))
+import System.IO.Error (ioeGetErrorString)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Timeout (timeout)
 import Test.Tasty (TestTree, testGroup)
@@ -45,6 +49,7 @@ tests = testGroup "events"
   , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
   , testCase "Standard Webhooks signature, callback and operator policy" webhook
   , testCase "restored deliveries, retries and refresh use the active egress policy" egressLifecycle
+  , testCase "state failures are redacted and invalid subscription IDs fail before delivery" persistence
   ]
 
 fifo :: IO ()
@@ -227,10 +232,13 @@ testOwner = MCP.Owner "fixture-owner"
 
 subscribe :: MCP.Runtime -> Codex.EventType -> Object -> Text -> IO ()
 subscribe runtime event arguments url = do
-  let fields = object ["name" .= event, "arguments" .= arguments, "delivery" .= object
-        ["mode" .= String "webhook", "url" .= url, "secret" .= String "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"]]
-  reply <- MCP.dispatch runtime (MCP.Context MCP.Legacy testOwner) (JsonRpcRequest (RequestIdNumber 1) "events/subscribe" (Just fields))
+  reply <- MCP.dispatch runtime (MCP.Context MCP.Legacy testOwner) (subscriptionRequest event arguments url)
   assertBool "subscription accepted" (either (const False) (const True) reply)
+
+subscriptionRequest :: Codex.EventType -> Object -> Text -> JsonRpcRequest
+subscriptionRequest event arguments url = JsonRpcRequest (RequestIdNumber 1) "events/subscribe" $
+  Just (object ["name" .= event, "arguments" .= arguments, "delivery" .= object
+    ["mode" .= String "webhook", "url" .= url, "secret" .= String "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"]])
 
 fakePost :: (Text -> Object -> IO ()) -> Webhook.Post
 fakePost receive target _ _ _ bytes = case decodeStrict' bytes :: Maybe Object of
@@ -406,15 +414,19 @@ webhook = do
       v4 = SockAddrInet 443 . tupleToHostAddress
       v6 address = SockAddrInet6 443 0 (tupleToHostAddress6 address) 0
       public = v4 (1,1,1,1)
+      public6 = v6 (0x2606,0x4700,0,0,0,0,0,0x1111)
       dnsRejection = either Just (const Nothing) . Callback.validateAddresses
   Webhook.signature key "evt_test" 1730000000 "{\"data\":42}" @?=
     "v1,C3IwD1cAD9K36y9lG7hcqrzBPHI7wnbboGzdTflvjNA="
   dnsRejection [] @?= Just Callback.DnsEmpty
+  dnsRejection [public, SockAddrInet 80 (tupleToHostAddress (1,1,1,1))] @?= Just Callback.DnsUnsupportedAddress
   forM_ [(0,0,0,0), (127,0,0,1), (10,0,0,1), (169,254,169,254), (100,100,100,200), (192,168,1,1), (198,18,0,1)] $ \address ->
     dnsRejection [public, v4 address] @?= Just Callback.DnsNonPublicIPv4
   forM_ [(0,0,0,0,0,0,0,1), (0,0,0,0,0,0xffff,0x7f00,1), (0x2001,0xdb8,0,0,0,0,0,1)] $ \address ->
     dnsRejection [public, v6 address] @?= Just Callback.DnsNonPublicIPv6
-  dnsRejection [public, v6 (0x2606,0x4700,0,0,0,0,0,0x1111)] @?= Nothing
+  Right approved <- pure (Callback.validateAddresses [public, public6, public])
+  map Callback.publicSocketAddress (toList approved) @?= [public, public6]
+  traverse Callback.numericAddress (toList approved) >>= (@?= [Just "1.1.1.1", Just "[2606:4700::1111]"])
   forM_ ["http://example.com/", "https://example.com@localhost/", "https://127.0.0.1/", "https://example.com:444/",
          "https://[::1]/", "https://0x7f.0x1/", "https://example.com/#fragment", "https://example.com/\nurl = bad"] $ \bad ->
     fmap Callback.urlText (Callback.callbackUrl bad) @?= Nothing
@@ -443,9 +455,7 @@ egressLifecycle = withCatalog $ \dir catalog -> do
         atomically (writeTQueue lookups host)
         answer <- atomically (readTQueue answers)
         maybe (fail "fixture DNS error") pure answer
-      add runtime context raw = MCP.dispatch runtime context (JsonRpcRequest (RequestIdNumber 1) "events/subscribe"
-        (Just (object ["name" .= Codex.Finished, "delivery" .= object
-          ["mode" .= String "webhook", "url" .= String raw, "secret" .= String "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX"]])))
+      add runtime context raw = MCP.dispatch runtime context (subscriptionRequest Codex.Finished KM.empty raw)
       code reply = either (Just . errorCode) (const Nothing) reply
       lookupWithin = timeout 3000000 (atomically (readTQueue lookups))
   Events.withEvents dir testOwner prime $ \events -> do
@@ -475,3 +485,33 @@ egressLifecycle = withCatalog $ \dir catalog -> do
   where
     isRightResult (Right _) = True
     isRightResult _ = False
+
+persistence :: IO ()
+persistence = withCatalog $ \dir catalog -> do
+  let path = dir </> "events.json"
+      url = "https://callback.test/fixture-private"
+      post = fakePost (\_ _ -> fail "Unexpected delivery")
+  Events.withEvents dir testOwner post $ \events -> do
+    _ <- atomically (Codex.beginCapture (Events.capture events) catalog)
+    runtime <- eventRuntime events
+    createDirectory path -- fail the atomic rename after a valid challenge
+    result <- MCP.dispatch runtime (MCP.Context MCP.Legacy testOwner) (subscriptionRequest Codex.Finished KM.empty url)
+    result @?= Left (MCP.rpcError (-32603) "Internal error")
+    report <- Events.diagnostics events
+    assertBool "redacted persistence diagnostic" ("Event persistence failures: 1" `T.isInfixOf` report &&
+      not (any (`T.isInfixOf` report) ["callback.test", "fixture-private", "whsec_", T.pack dir]))
+    assertBool "temporary state is cleaned up" . all (not . T.isPrefixOf ".events.tmp" . T.pack) =<< listDirectory dir
+    removeDirectory path
+    subscribe runtime Codex.Finished KM.empty url
+  -- Changing an ID in a version-1 file must not inject an HTTP header or
+  -- an option into curl's config. A failed load leaves the file untouched.
+  Right (Object state) <- eitherDecodeStrict' <$> BS.readFile path
+  Just (Object entries) <- pure (KM.lookup "subscriptions" state)
+  [entry] <- pure (KM.elems entries)
+  let corrupt = BL.toStrict (encode (Object (KM.insert "subscriptions" (object ["bad\nfixture-private" .= entry]) state)))
+  BS.writeFile path corrupt
+  loaded <- try (Events.withEvents dir testOwner post (const (pure ())))
+  case loaded of
+    Left (err :: IOException) -> ioeGetErrorString err @?= "Events persistence: inconsistent subscription identity"
+    Right () -> fail "Expected the invalid state to fail closed"
+  BS.readFile path >>= (@?= corrupt)

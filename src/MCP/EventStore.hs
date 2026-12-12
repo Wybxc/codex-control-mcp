@@ -15,11 +15,11 @@ import System.Posix.IO
 import System.Posix.Unistd (fileSynchronise)
 import System.Posix.User (getEffectiveUserID)
 
-withStore :: FromJSON a => FilePath -> a -> (FilePath -> a -> IO b) -> IO b
 -- Filesystem exceptions can carry paths or other implementation details.
 stateIO :: IO a -> IO a
 stateIO action = action `catch` \(_ :: IOException) -> fail "Events persistence failed"
 
+withStore :: FromJSON a => FilePath -> a -> (FilePath -> a -> IO b) -> IO b
 withStore path empty use = do
   directory <- stateIO $ do
     directory <- canonicalizePath path

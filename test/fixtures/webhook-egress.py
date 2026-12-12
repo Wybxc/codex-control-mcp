@@ -42,6 +42,8 @@ class Handler(socketserver.BaseRequestHandler):
                             b"Content-Length: 0\r\n\r\n")
             elif path == b"/large":
                 tls.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + b"x" * 8192)
+            elif path == b"/gone":
+                respond(tls, b"410 Gone", b"x" * 8192)
             elif path == b"/stall":
                 print("waiting", flush=True)
                 # Wait for cancellation or the client's deadline to close the real connection.
@@ -54,12 +56,13 @@ class Handler(socketserver.BaseRequestHandler):
                 body = json.loads(raw)
                 if body.get("type") == "verification":
                     assert fields[b"webhook-id"] == b"msg_verification_" + body["challenge"].encode()
-                    respond(tls, b"200 OK", json.dumps({"challenge": body["challenge"]}).encode())
+                    echo = json.dumps({"challenge": body["challenge"]}).encode()
+                    respond(tls, b"200 OK", echo.ljust(8192) if path == b"/oversized-echo" else echo)
                 else:
                     assert fields[b"webhook-id"] == body["eventId"].encode()
-                    print("event " + body["eventId"], flush=True)
-                    if not self.server.failed_once:
-                        self.server.failed_once = True
+                    assert fields[b"x-mcp-subscription-id"].startswith(b"sub_")
+                    print("event " + body["eventId"] + " " + hashlib.sha256(raw).hexdigest(), flush=True)
+                    if self.server.address_family == socket.AF_INET:
                         return  # The POST arrived, but no response reached the Bridge.
                     else:
                         respond(tls, b"200 OK", b"")
@@ -108,9 +111,10 @@ with Origin(("127.0.0.1", 0), Handler) as ipv4, \
         IPv6Origin(("::1", 0), Handler) as ipv6, socket.socket(socket.AF_INET6) as refused:
     for server in (ipv4, ipv6):
         server.tls = context
-        server.failed_once = False
         print(server.server_address[1], flush=True)
-    refused.bind(("::1", 0))
+    # Reserve the IPv6 side of the IPv4 origin's port without listening.
+    # Both the direct curl pin and the delegated dial hit only our sockets.
+    refused.bind(("::1", ipv4.server_address[1]))
     print(refused.getsockname()[1], flush=True)
     Thread(target=ipv6.serve_forever, daemon=True).start()
     ipv4.serve_forever()

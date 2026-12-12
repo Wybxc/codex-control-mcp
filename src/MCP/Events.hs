@@ -76,6 +76,10 @@ withEvents directory ownerId post use = withStore directory (State 1 Map.empty) 
     fail "Events persistence: unsupported state format or limits"
   now <- getCurrentTime
   let initial = prune now ownerId restored
+  -- This key also becomes a delivery header. Check persisted keys
+  -- against the identity before starting workers or rewriting the store.
+  unless (all (\(sid, sub) -> sid == identityKey (identity sub)) (Map.toList (subscriptions initial))) $
+    fail "Events persistence: inconsistent subscription identity"
   when (initial /= restored) (stateIO (writeStore path initial >>= either throwIO pure))
   events <- Events path <$> newMVar initial <*> newTVarIO initial <*> newMVar Map.empty
     <*> newTVarIO Nothing <*> newTVarIO 0 <*> newTVarIO Set.empty <*> newTBQueueIO 256 <*> newTVarIO 0

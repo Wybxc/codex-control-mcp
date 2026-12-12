@@ -47,7 +47,7 @@ callbackUrl url = do
 data DnsRejection = DnsEmpty | DnsNonPublicIPv4 | DnsNonPublicIPv6 | DnsUnsupportedAddress
   deriving (Eq, Ord, Show)
 
--- Every address in the resolver result must pass before curl is started.
+-- Every address in the resolver result must pass before a destination dial.
 -- The constructor stays here so the dialer cannot consume raw DNS results.
 newtype PublicAddress = PublicAddress SockAddr
 
@@ -56,12 +56,11 @@ validateAddresses addresses = do
   candidates <- maybe (Left DnsEmpty) Right (nonEmpty (nub addresses))
   traverse approve candidates
   where
-    approve address
-      | publicAddress address = Right (PublicAddress address)
-      | otherwise = Left $ case address of
-          SockAddrInet {} -> DnsNonPublicIPv4
-          SockAddrInet6 {} -> DnsNonPublicIPv6
-          _ -> DnsUnsupportedAddress
+    approve address = case address of
+      SockAddrInet 443 _ -> check DnsNonPublicIPv4
+      SockAddrInet6 443 _ _ _ -> check DnsNonPublicIPv6
+      _ -> Left DnsUnsupportedAddress
+      where check reason = if publicAddress address then Right (PublicAddress address) else Left reason
 
 publicSocketAddress :: PublicAddress -> SockAddr
 publicSocketAddress (PublicAddress address) = address

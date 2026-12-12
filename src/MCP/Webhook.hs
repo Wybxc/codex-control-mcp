@@ -55,7 +55,7 @@ deliveryIssue :: DeliveryError -> Text
 deliveryIssue (DnsRejected DnsEmpty) = "DNS returned no addresses"
 deliveryIssue (DnsRejected DnsNonPublicIPv4) = "DNS included non-public IPv4"
 deliveryIssue (DnsRejected DnsNonPublicIPv6) = "DNS included non-public IPv6"
-deliveryIssue (DnsRejected DnsUnsupportedAddress) = "DNS included an unsupported address family"
+deliveryIssue (DnsRejected DnsUnsupportedAddress) = "DNS included an unsupported address or port"
 deliveryIssue DnsLookupFailed = "DNS lookup failed"
 deliveryIssue CallbackTimeout = "timeout"
 deliveryIssue ConnectionFailed = "egress or connection failed"

@@ -7,6 +7,7 @@ import qualified Data.ByteString.Char8 as B8
 import Data.Char (isAlphaNum, isAscii)
 import Data.Foldable (toList)
 import Data.List.NonEmpty (NonEmpty)
+import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
 import MCP.Callback
 import MCP.Webhook
@@ -16,8 +17,7 @@ import System.Directory (executable, getPermissions)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (isAbsolute, normalise)
-import System.IO (hClose, hFlush)
-import System.IO.Temp (withSystemTempFile)
+import System.IO (hClose)
 import System.Posix.Files (getSymbolicLinkStatus, isSocket)
 import System.Process
 import System.Timeout (timeout)
@@ -123,20 +123,9 @@ curlPostWith resolve caBundle egress = signedPost $ \target headers body -> do
 
 sendCurl :: Maybe FilePath -> [(B8.ByteString, B8.ByteString)] -> CallbackUrl -> [BS.ByteString] -> BS.ByteString
   -> IO (Either DeliveryError (Int, BS.ByteString))
-sendCurl caBundle routeOptions target headers body =
-  withSystemTempFile "codex-mcp-event.body" $ \path file -> do
-    BS.hPut file body
-    hFlush file
-    let options = routeOptions ++ [("url", encodeUtf8 (urlText target)), ("data-binary", B8.pack ('@' : path))]
-          ++ map ("header",) headers ++ [("cacert", B8.pack ca) | Just ca <- [caBundle]]
-        config = B8.unlines [k <> " = \"" <> escape v <> "\"" | (k, v) <- options]
-        escape = BS.concatMap (\c -> if c == 34 || c == 92 then BS.pack [92, c] else BS.singleton c)
-        curl = (proc curlPath
-          [ "--disable", "--config", "-", "--silent", "--http1.1", "--globoff"
-          , "--proto", "=https", "--proto-redir", "=https", "--no-location", "--max-redirs", "0"
-          , "--max-time", "8", "--max-filesize", "4096", "--write-out", "\\n%{http_code}"
-          ]) {env = Just [], std_in = CreatePipe, std_out = CreatePipe, std_err = NoStream, close_fds = True}
-    withCreateProcess curl $ \input output _ process -> case (input, output) of
+sendCurl caBundle routeOptions target headers body
+  | any (BS.any control . snd) options = pure (Left ConnectionFailed)
+  | otherwise = withCreateProcess curl $ \input output _ process -> case (input, output) of
       (Just request, Just reply) -> do
         BS.hPut request config
         hClose request
@@ -147,6 +136,19 @@ sendCurl caBundle routeOptions target headers body =
             exit <- waitForProcess process
             pure (decodeResponse exit bytes)
       _ -> pure (Left ConnectionFailed)
+  where
+    -- Compact JSON and signed headers stay on the private stdin pipe. No
+    -- argument may introduce a new config line. data-raw never expands @file.
+    options = routeOptions ++ [("url", encodeUtf8 (urlText target)), ("data-raw", body)]
+      ++ map ("header",) headers ++ [("cacert", encodeUtf8 (T.pack ca)) | Just ca <- [caBundle]]
+    control c = c < 32 || c == 127
+    config = B8.unlines [k <> " = \"" <> escape v <> "\"" | (k, v) <- options]
+    escape = BS.concatMap (\c -> if c == 34 || c == 92 then BS.pack [92, c] else BS.singleton c)
+    curl = (proc curlPath
+      [ "--disable", "--config", "-", "--silent", "--http1.1", "--globoff"
+      , "--proto", "=https", "--proto-redir", "=https", "--no-location", "--max-redirs", "0"
+      , "--max-time", "8", "--max-filesize", "4096", "--write-out", "\\n%{http_code}"
+      ]) {env = Just [], std_in = CreatePipe, std_out = CreatePipe, std_err = NoStream, close_fds = True}
 
 decodeResponse :: ExitCode -> BS.ByteString -> Either DeliveryError (Int, BS.ByteString)
 decodeResponse exit bytes
