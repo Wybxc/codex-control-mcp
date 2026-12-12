@@ -48,6 +48,8 @@ tests = testGroup "events"
   , testCase "observation dedup reclaims expired and oldest timestamps" dedupPressure
   , testCase "partial item and plan catalogs retain only compatible selectors" partialCatalog
   , testCase "Standard Webhooks signature, callback and operator policy" webhook
+  , testCase "private HTTPS origins are exact and share curl's authority" originPolicy
+  , testCase "private renewals, restoration and revocation honor only the active operator grant" privateLifecycle
   , testCase "cancelling a lookup does not wait for libc or release a busy slot" cancelLookup
   , testCase "restored deliveries, retries and refresh use the active egress policy" egressLifecycle
   , testCase "state failures are redacted and invalid subscription IDs fail before delivery" persistence
@@ -150,7 +152,7 @@ lifecycle = withCatalog $ \dir catalog -> do
       pop = timeout 4000000 (atomically (readTQueue requests)) >>= maybe (fail "Expected a delivery") pure
       terminal thread turn status = Codex.Turn thread turn status
       publish sink messages = getCurrentTime >>= \now -> atomically (mapM_ (sink now now) messages)
-  subscribed <- Events.withEvents dir (MCP.owner ctx) (receiver 503) $ \active -> do
+  subscribed <- Events.withEvents dir (MCP.owner ctx) Callback.StrictPublic (receiver 503) $ \active -> do
     (sink, runtime) <- activate active
     r1 <- output "events/subscribe" addArgs runtime
     r2 <- output "events/subscribe" addArgs runtime
@@ -184,7 +186,7 @@ lifecycle = withCatalog $ \dir catalog -> do
             _ -> value
       BL.writeFile path (encode (Object (KM.insert "subscriptions" (Object (fmap previousVersion entries)) state)))
     _ -> fail "Expected a subscription file"
-  Events.withEvents dir (MCP.owner ctx) (receiver 200) $ \active -> do
+  Events.withEvents dir (MCP.owner ctx) Callback.StrictPublic (receiver 200) $ \active -> do
     (sink, runtime) <- activate active
     timeout 250000 (atomically (readTQueue requests)) >>= (@?= Nothing)
     publish sink [terminal "thread-1" "new-turn" "completed"]
@@ -245,7 +247,7 @@ fakePost :: (Text -> Object -> IO ()) -> Webhook.Post
 fakePost receive target _ _ _ bytes = case decodeStrict' bytes :: Maybe Object of
   Just body | Just challenge <- KM.lookup "challenge" body ->
     pure (Right (200, BL.toStrict (encode (object ["challenge" .= challenge]))))
-  Just body -> receive (Callback.urlText target) body >> pure (Right (200, ""))
+  Just body -> receive (Callback.requestUrl target) body >> pure (Right (200, ""))
   _ -> pure (Left Webhook.ConnectionFailed)
 
 sendSignals :: Codex.Ingress -> [Codex.Signal] -> IO ()
@@ -265,7 +267,7 @@ generationEdges = withCatalog $ \dir catalog -> do
       clear = Codex.Flags "thread-1" [] True
       fill = [Codex.Item Codex.Progress "unrelated" "turn-1" ("item-" <> T.pack (show n))
               "commandExecution" | n <- [1 .. 260 :: Int]]
-  Events.withEvents dir testOwner post $ \active -> do
+  Events.withEvents dir testOwner Callback.StrictPublic post $ \active -> do
     (first, finish) <- atomically (Codex.beginCapture (Events.capture active) catalog)
     sendSignals first [approval, flags]
     runtime <- eventRuntime active
@@ -322,7 +324,7 @@ withSlowCallback run = withCatalog $ \dir catalog -> do
   let post = fakePost $ \url body -> if "slow" `T.isSuffixOf` url
         then atomically (writeTQueue slow body) >> atomically (readTMVar unblock)
         else atomically (writeTQueue fast body)
-  Events.withEvents dir testOwner post $ \active -> do
+  Events.withEvents dir testOwner Callback.StrictPublic post $ \active -> do
     (push, finish) <- atomically (Codex.beginCapture (Events.capture active) catalog)
     runtime <- eventRuntime active
     let onlyThread = KM.singleton "threadId" (String "thread-1")
@@ -347,7 +349,7 @@ historyTiming = withCatalog $ \dir catalog -> do
       history turn time = object (["id" .= (turn :: Text), "status" .= String "completed"]
         ++ ["completedAt" .= (seconds :: Integer) | Just seconds <- [time]])
       timestamp = floor . utcTimeToPOSIXSeconds
-  Events.withEvents dir testOwner post $ \active -> do
+  Events.withEvents dir testOwner Callback.StrictPublic post $ \active -> do
     (push, _) <- atomically (Codex.beginCapture (Events.capture active) catalog)
     runtime <- eventRuntime active
     subscribe runtime Codex.Finished KM.empty "https://callback.example.com/history"
@@ -411,7 +413,7 @@ partialCatalog = withCatalog $ \dir catalog -> do
 webhook :: IO ()
 webhook = do
   let key = fromMaybe (error "invalid fixed key") (Webhook.signingKey "whsec_AAECAwQFBgcICQoLDA0ODxAREhMUFRYX")
-      url = fromMaybe (error "invalid fixed URL") (Callback.callbackUrl "https://callback.example.com/v1")
+      url = fromMaybe (error "invalid fixed URL") (Callback.callbackUrl "https://callback.example.com/v1" >>= Callback.authorize Callback.StrictPublic)
       v4 = SockAddrInet 443 . tupleToHostAddress
       v6 address = SockAddrInet6 443 0 (tupleToHostAddress6 address) 0
       public = v4 (1,1,1,1)
@@ -429,24 +431,105 @@ webhook = do
   dnsRejection [public6, SockAddrInet6 443 0 global6 1] @?= Just Callback.DnsNonPublicIPv6
   dnsRejection [public6, SockAddrInet6 443 1 global6 0] @?= Just Callback.DnsNonPublicIPv6
   Right approved <- pure (Callback.validateAddresses [public, public6, public])
-  map Callback.publicSocketAddress (toList approved) @?= [public, public6]
   map Callback.numericAddress (toList approved) @?= ["1.1.1.1", "[2606:4700::1111]"]
   let local host = do
-        host @?= Callback.callbackHost url
+        host @?= "callback.example.com"
         pure [public, public6, public]
-  Egress.connectionOptions (Egress.Local local) url >>= (@?= Right
-    [("proxy",""), ("noproxy","*"), ("resolve","callback.example.com:443:1.1.1.1,[2606:4700::1111]"), ("connect-timeout","4")])
+  Egress.connectionOptions local url >>= (@?= Right
+    [("proxy",""), ("noproxy","*"), ("resolve","callback.example.com:443:1.1.1.1,[2606:4700::1111]")])
   forM_ ["http://example.com/", "https://example.com@localhost/", "https://127.0.0.1/", "https://example.com:444/",
          "https://[::1]/", "https://0x7f.0x1/", "https://example.com/#fragment", "https://example.com/\nurl = bad"] $ \bad ->
     fmap Callback.urlText (Callback.callbackUrl bad) @?= Nothing
-  let compatible version features = Egress.supportsSocketProxy ("curl fixture libcurl/" <> version <> "\nFeatures: " <> features)
-  compatible "8.7.1" "SSL IPv6 UnixSockets" @?= True
-  compatible "7.83.1" "SSL IPv6 UnixSockets" @?= False
-  compatible "8.7.1" "SSL IPv6" @?= False
-  compatible "invalid" "UnixSockets" @?= False
   Webhook.verify (\_ _ _ _ _ -> pure (Right (200, "{\"challenge\":\"wrong\"}"))) url "sub-test" key
     >>= (@?= Left Webhook.ChallengeFailed)
   BS.length (Webhook.signature key "new" 1730000000 "") @?= 47
+
+originPolicy :: IO ()
+originPolicy = do
+  Just Callback.StrictPublic <- pure (Callback.callbackPolicy [])
+  let origin = "https://hooks.example.com"
+      other = "https://other.test"
+      malformed =
+        [ "", "http://hooks.example.com", "https://127.0.0.1", "https://[::1]", "https://0x7f.1"
+        , "https://*.example.com", "https://@hooks.example.com", "https://user@hooks.example.com"
+        , "https://hooks.example.com@other.test", "https://hooks.example.com.", "https://hooks..example.com"
+        , "https://hooks%2eexample.com", "https://hooks.example.com%2f.other.test", "https://hooks.example.com\\@other.test"
+        , "https://hóoks.example.com", "https:////hooks.example.com", origin <> ":", origin <> ":0443"
+        , origin <> ":8443", origin <> "#", origin <> "/#fragment", origin <> "\n", origin <> "/%zz" ]
+  forM_ malformed $ \raw -> fmap Callback.urlText (Callback.callbackUrl raw) @?= Nothing
+  forM_ (malformed ++ map (origin <>) ["/path", "?", "/?x", "//"]) $ \raw ->
+    isJust (Callback.callbackPolicy [other, raw]) @?= False
+  Just policy <- pure (Callback.callbackPolicy ["HTTPS://Hooks.EXAMPLE.com:443/", other])
+  let allow raw = Callback.callbackUrl raw >>= Callback.authorize policy
+  forM_ ["https://example.com", "https://sub.hooks.example.com", "https://other-hooks.example.com",
+         origin <> ".other.test", "https://public.example.org/?next=" <> origin] $ \raw ->
+    isJust (allow raw) @?= False
+  forM_ [(origin, origin), ("HTTPS://HOOKS.example.com:443//p%2Fq?a=b", origin <> "//p%2Fq?a=b"),
+         (other <> "/other", other <> "/other")] $ \(raw, actual) -> do
+    Just target <- pure (allow raw)
+    Callback.requestUrl target @?= actual
+    Egress.connectionOptions (\_ -> fail "Private callback entered the public resolver") target >>= (@?= Right [])
+
+privateLifecycle :: IO ()
+privateLifecycle = withCatalog $ \dir catalog -> do
+  calls <- newTQueueIO
+  let origin = "https://one.test"
+      other = "https://two.test"
+      first = origin <> "/private"
+      second = other <> "/kept"
+      path = dir </> "events.json"
+      ctx = MCP.Context MCP.Legacy testOwner
+      post target sid ident keys body = do
+        atomically (writeTQueue calls (Callback.requestUrl target))
+        fakePost (\_ _ -> pure ()) target sid ident keys body
+      run policy use = Events.withEvents dir testOwner policy post $ \active -> do
+        (emit, _) <- atomically (Codex.beginCapture (Events.capture active) catalog)
+        runtime <- eventRuntime active
+        use active runtime emit
+      add runtime = subscribe runtime Codex.Finished KM.empty
+      deny runtime url = do
+        let request = subscriptionRequest Codex.Finished KM.empty url
+            spoof (Object args) = Object (KM.insert "privateWebhookOrigin" (String url) args)
+            spoof value = value
+        reply <- MCP.dispatch runtime ctx request {requestParams = spoof <$> requestParams request}
+        either (Just . errorCode) (const Nothing) reply @?= Just (-32015)
+        either errorData (const Nothing) reply @?= Just (object ["reason" .= String "invalid_url"])
+      drain expected = atomically (flushTQueue calls) >>= (@?= expected)
+      onlyKept emit = do
+        sendSignals emit [Codex.Turn "thread" "turn" "completed"]
+        takeTest calls >>= (@?= second)
+        timeout 250000 (atomically (readTQueue calls)) >>= (@?= Nothing)
+  Just both <- pure (Callback.callbackPolicy [origin, other])
+  Just reduced <- pure (Callback.callbackPolicy [other])
+  run both $ \_ runtime _ -> do
+    deny runtime "https://public.example.org/hook"
+    deny runtime "https://one.test.other.test/hook"
+    add runtime first
+    add runtime first -- authorized cache hit
+    add runtime second
+    drain [first, second]
+  saved <- BS.readFile path
+  result <- try (run Callback.StrictPublic (\_ _ _ -> pure ()))
+  case result of
+    Left (_ :: IOException) -> pure ()
+    Right () -> fail "Dropping the last private flag resumed a private store"
+  BS.readFile path >>= (@?= saved)
+  run reduced $ \active runtime emit -> do
+    deny runtime first -- renewal cannot rely on the old verification
+    drain []
+    report <- Events.diagnostics active
+    assertBool "revocation is visible without private data" $
+      "Subscriptions removed by callback policy at startup: 1" `T.isInfixOf` report &&
+      "origin not authorized" `T.isInfixOf` report && not ("one.test" `T.isInfixOf` report)
+    onlyKept emit
+    add runtime second -- renewal after restart requires a new challenge
+    drain [second]
+    stored <- BS.readFile path
+    assertBool "revoked target removed before unsubscribe" (not (BS.isInfixOf "one.test" stored))
+    let cleanup = (subscriptionRequest Codex.Finished KM.empty first) {requestMethod = "events/unsubscribe"}
+    MCP.dispatch runtime ctx cleanup
+      >>= (@?= Right (object []))
+  run both $ \_ _ emit -> onlyKept emit -- restoring a grant cannot resurrect deleted state
 
 cancelLookup :: IO ()
 cancelLookup = do
@@ -485,15 +568,24 @@ egressLifecycle = withCatalog $ \dir catalog -> do
       add runtime context raw = MCP.dispatch runtime context (subscriptionRequest Codex.Finished KM.empty raw)
       code reply = either (Just . errorCode) (const Nothing) reply
       lookupWithin = timeout 3000000 (atomically (readTQueue lookups))
-  Events.withEvents dir testOwner prime $ \events -> do
+  Events.withEvents dir testOwner Callback.StrictPublic prime $ \events -> do
     _ <- atomically (Codex.beginCapture (Events.capture events) catalog)
     runtime <- eventRuntime events
     code <$> add runtime other url >>= (@?= Just (-32600))
     code <$> add runtime owner "https://127.0.0.1/" >>= (@?= Just (-32602))
     readTVarIO calls >>= (@?= 0)
     assertBool "fixture subscription created" . isRightResult =<< add runtime owner url
+  -- A previous public grant cannot silently switch to ordinary DNS, even
+  -- when the operator names the same origin in a private configuration.
+  Just private <- pure (Callback.callbackPolicy ["https://callback.test"])
+  saved <- BS.readFile (dir </> "events.json")
+  switched <- try (Events.withEvents dir testOwner private prime (const (pure ())))
+  case switched of
+    Left (_ :: IOException) -> pure ()
+    Right () -> fail "Private mode accepted a populated strict store"
+  BS.readFile (dir </> "events.json") >>= (@?= saved)
   atomically $ mapM_ (writeTQueue answers) [Nothing, Just [local], Just []]
-  Events.withEvents dir testOwner (Egress.curlPostWith Nothing (Egress.Local resolver)) $ \events -> do
+  Events.withEvents dir testOwner Callback.StrictPublic (Egress.curlPostWith Nothing resolver) $ \events -> do
     (sink, _) <- atomically (Codex.beginCapture (Events.capture events) catalog)
     runtime <- eventRuntime events
     now <- getCurrentTime
@@ -518,7 +610,7 @@ persistence = withCatalog $ \dir catalog -> do
   let path = dir </> "events.json"
       url = "https://callback.test/fixture-private"
       post = fakePost (\_ _ -> fail "Unexpected delivery")
-  Events.withEvents dir testOwner post $ \events -> do
+  Events.withEvents dir testOwner Callback.StrictPublic post $ \events -> do
     _ <- atomically (Codex.beginCapture (Events.capture events) catalog)
     runtime <- eventRuntime events
     createDirectory path -- fail the atomic rename after a valid challenge
@@ -537,7 +629,7 @@ persistence = withCatalog $ \dir catalog -> do
   [entry] <- pure (KM.elems entries)
   let corrupt = BL.toStrict (encode (Object (KM.insert "subscriptions" (object ["bad\nfixture-private" .= entry]) state)))
   BS.writeFile path corrupt
-  loaded <- try (Events.withEvents dir testOwner post (const (pure ())))
+  loaded <- try (Events.withEvents dir testOwner Callback.StrictPublic post (const (pure ())))
   case loaded of
     Left (err :: IOException) -> ioeGetErrorString err @?= "Events persistence: inconsistent subscription identity"
     Right () -> fail "Expected the invalid state to fail closed"

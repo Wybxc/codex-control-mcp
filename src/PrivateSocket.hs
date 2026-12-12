@@ -1,13 +1,12 @@
 module PrivateSocket
-  ( ensurePrivate, privateDirectory, privateSocketPath, webhookSocket, existingWebhookSocket, withPrivateSocket
+  ( ensurePrivate, privateDirectory, withPrivateSocket
   ) where
 
 import Control.Exception (bracket, onException)
 import Control.Monad (unless)
-import Data.Char (isAlphaNum, isAscii)
 import qualified Network.Socket as Socket
 import System.Directory (canonicalizePath, removeFile)
-import System.FilePath (isAbsolute, takeDirectory, takeFileName, (</>))
+import System.FilePath (takeDirectory, takeFileName, (</>))
 import System.IO.Error (catchIOError, isDoesNotExistError)
 import qualified System.Posix.Files as Posix
 import System.Posix.Types (UserID)
@@ -21,8 +20,6 @@ ensurePrivate label kind info = do
       (Posix.unionFileModes Posix.groupModes Posix.otherModes) == Posix.nullFileMode) $
     fail (label <> " must belong to the server user and disallow group and other access")
 
-newtype SocketPath = SocketPath FilePath
-
 privateDirectory :: FilePath -> IO FilePath
 privateDirectory path = do
   directory <- canonicalizePath path
@@ -31,29 +28,11 @@ privateDirectory path = do
   checkAncestors owner (takeDirectory directory)
   pure directory
 
-privateSocketPath :: FilePath -> IO SocketPath
-privateSocketPath path = do
+withPrivateSocket :: FilePath -> (Socket.Socket -> IO a) -> IO a
+withPrivateSocket path run = do
   directory <- privateDirectory (takeDirectory path)
-  pure (SocketPath (directory </> takeFileName path))
-
--- A webhook socket also has to survive curl's proxy URL parser unchanged.
-webhookSocket :: FilePath -> IO SocketPath
-webhookSocket path = do
-  unless (isAbsolute path && length path < 104 && all safe path) (fail "Invalid webhook socket path")
-  checked@(SocketPath canonical) <- privateSocketPath path
-  unless (canonical == path) (fail "Non-canonical webhook socket path")
-  pure checked
-  where safe c = isAscii c && (isAlphaNum c || c `elem` ("/._-" :: String))
-
-existingWebhookSocket :: FilePath -> IO FilePath
-existingWebhookSocket path = do
-  SocketPath name <- webhookSocket path
-  Posix.getSymbolicLinkStatus name >>= ensurePrivate "Webhook egress socket" Posix.isSocket
-  pure name
-
-withPrivateSocket :: SocketPath -> (Socket.Socket -> IO a) -> IO a
-withPrivateSocket (SocketPath socketPath) run = do
-  let bind = do
+  let socketPath = directory </> takeFileName path
+      bind = do
         socket <- Socket.socket Socket.AF_UNIX Socket.Stream Socket.defaultProtocol
         (do
             Socket.bind socket (Socket.SockAddrUnix socketPath)

@@ -20,7 +20,7 @@ import qualified Network.Wai as Wai
 import qualified Network.Wai.Handler.Warp as Warp
 import Network.Wai.Middleware.RequestSizeLimit
   (defaultRequestSizeLimitSettings, requestSizeLimitMiddleware, setMaxLengthForRequest, setOnLengthExceeded)
-import PrivateSocket (ensurePrivate, privateSocketPath, withPrivateSocket)
+import PrivateSocket (ensurePrivate, withPrivateSocket)
 import System.IO (hClose)
 import qualified System.Posix.Files as Posix
 import qualified System.Posix.IO as PosixIO
@@ -43,7 +43,7 @@ runHttp (Http endpoint origins) build = do
   case endpoint of
     Unix path ->
       let owner = Owner "unix-owner" in serve owner (const (Just owner)) ["localhost"] (\app ->
-        privateSocketPath path >>= \socketPath -> withPrivateSocket socketPath (\socket -> Warp.runSettingsSocket warp socket app))
+        withPrivateSocket path (\socket -> Warp.runSettingsSocket warp socket app))
     LoopbackTCP address listenPort tokenFile -> do
       (owner, auth) <- tokenAuth <$> readToken tokenFile
       let n = portNumber listenPort

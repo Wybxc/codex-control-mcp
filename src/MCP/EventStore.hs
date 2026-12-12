@@ -19,6 +19,7 @@ stateIO :: IO a -> IO a
 stateIO action = action `catch` \(_ :: IOException) -> fail "Events persistence failed"
 
 withStore :: FromJSON a => FilePath -> a -> (FilePath -> a -> IO b) -> IO b
+withStore "" _ _ = fail "Events state directory must not be empty"
 withStore path empty use = do
   directory <- stateIO (privateDirectory path)
   let lockPath = directory </> "events.lock"

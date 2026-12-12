@@ -17,7 +17,7 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
-import MCP.Callback (CallbackUrl, DnsRejection (..), dnsIssue)
+import MCP.Callback (AuthorizedCallback, DnsRejection (..), dnsIssue)
 
 data SigningKey = SigningKey !Text !BS.ByteString deriving (Eq)
 
@@ -40,11 +40,12 @@ signature :: SigningKey -> Text -> Integer -> BS.ByteString -> BS.ByteString
 signature (SigningKey _ secret) ident timestamp body = "v1," <> BE.convertToBase BE.Base64 mac
   where mac = hmac secret (encodeUtf8 ident <> "." <> B8.pack (show timestamp) <> "." <> body) :: HMAC SHA256
 
-data DeliveryError = DnsRejected !DnsRejection | CallbackTimeout
-  | ConnectionFailed | TrustedEgressFailed | TlsFailed | RedirectRejected | ResponseTooLarge | ChallengeFailed
+data DeliveryError = OriginDenied | DnsRejected !DnsRejection | CallbackTimeout
+  | ConnectionFailed | TlsFailed | RedirectRejected | ResponseTooLarge | ChallengeFailed
   deriving (Eq, Ord, Show)
 
 callbackReason :: DeliveryError -> Text
+callbackReason OriginDenied = "invalid_url"
 callbackReason (DnsRejected DnsLookupFailed) = "connection_failed"
 callbackReason (DnsRejected _) = "invalid_url"
 callbackReason CallbackTimeout = "timeout"
@@ -53,21 +54,21 @@ callbackReason RedirectRejected = "challenge_failed"
 callbackReason _ = "connection_failed"
 
 retryable :: DeliveryError -> Bool
-retryable problem = problem `elem` [CallbackTimeout, ConnectionFailed, TrustedEgressFailed, DnsRejected DnsLookupFailed, TlsFailed]
+retryable problem = problem `elem` [CallbackTimeout, ConnectionFailed, DnsRejected DnsLookupFailed, TlsFailed]
 
 deliveryIssue :: DeliveryError -> Text
+deliveryIssue OriginDenied = "origin not authorized"
 deliveryIssue (DnsRejected reason) = dnsIssue reason
 deliveryIssue CallbackTimeout = "timeout"
-deliveryIssue ConnectionFailed = "egress or connection failed"
-deliveryIssue TrustedEgressFailed = "trusted egress unavailable or refused the tunnel"
+deliveryIssue ConnectionFailed = "connection failed"
 deliveryIssue TlsFailed = "TLS failed"
 deliveryIssue RedirectRejected = "redirect rejected"
 deliveryIssue ResponseTooLarge = "response limit exceeded"
 deliveryIssue ChallengeFailed = "challenge rejected"
 
-type Post = CallbackUrl -> Text -> Text -> [SigningKey] -> BS.ByteString -> IO (Either DeliveryError (Int, BS.ByteString))
+type Post = AuthorizedCallback -> Text -> Text -> [SigningKey] -> BS.ByteString -> IO (Either DeliveryError (Int, BS.ByteString))
 
-signedPost :: (CallbackUrl -> [BS.ByteString] -> BS.ByteString -> IO (Either DeliveryError (Int, BS.ByteString))) -> Post
+signedPost :: (AuthorizedCallback -> [BS.ByteString] -> BS.ByteString -> IO (Either DeliveryError (Int, BS.ByteString))) -> Post
 signedPost send target subscription ident keys body = do
   timestamp <- floor <$> getPOSIXTime
   let sign = B8.unwords (map (\key -> signature key ident timestamp body) keys)
@@ -79,7 +80,7 @@ signedPost send target subscription ident keys body = do
     , "webhook-signature: " <> sign
     ] body
 
-verify :: Post -> CallbackUrl -> Text -> SigningKey -> IO (Either DeliveryError ())
+verify :: Post -> AuthorizedCallback -> Text -> SigningKey -> IO (Either DeliveryError ())
 verify post target subscription key = do
   nonce <- getRandomBytes 24 :: IO BS.ByteString
   let nonceBytes = BE.convertToBase BE.Base16 nonce
